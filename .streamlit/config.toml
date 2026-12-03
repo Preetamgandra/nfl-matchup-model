@@ -1,0 +1,6 @@
+# Skip Streamlit's first-run email prompt (it blocks the server from starting).
+[server]
+headless = true
+
+[browser]
+gatherUsageStats = false
