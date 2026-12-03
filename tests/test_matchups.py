@@ -120,3 +120,32 @@ def test_real_week13_matchup():
         assert players["player"].n_unique() == 7
     assert table["def_rank"].min() >= 1
     assert table["def_rank"].max() <= 32
+
+
+# ---------- player game log ----------
+
+def test_player_game_log_keeps_both_teams_roles_and_slots():
+    stats = toy_stats([
+        ("g1", 1, "KC", "DEN", "a", {"fantasy_points": 10, "targets": 6}),
+        ("g3", 3, "LV", "KC", "a", {"fantasy_points": 7}),  # traded, no tracked role
+        ("g4", 4, "LV", "SF", "a", {"fantasy_points": 30}),  # after through_week
+        ("g1", 1, "KC", "DEN", "b", {"fantasy_points": 99}),
+    ]).with_columns(pl.lit("WR").alias("position"))
+    weekly = toy_roles([
+        ("g1", 1, "KC", "DEN", "WR1", "a"),
+        ("g2", 2, "KC", "BUF", "WR1", "a"),  # held the role, no stats row -> zeros
+    ])
+    role_stats = defense.all_role_game_stats(weekly, stats)
+    flagged = pl.DataFrame({
+        "game_id": ["g1", "g2", "g3", "g4"], "home_team": ["KC", "BUF", "KC", "SF"],
+        "is_primetime": [True, False, False, False], "slot": ["SNF", None, None, None],
+    })
+    log = matchups.player_game_log(stats, role_stats, flagged, "a", through_week=3)
+    assert log["week"].to_list() == [3, 2, 1]  # newest first, week 4 cut
+    assert log["team"].to_list() == ["LV", "KC", "KC"]
+    assert log["opponent"].to_list() == ["KC", "BUF", "DEN"]
+    assert log["is_home"].to_list() == [False, False, True]
+    assert log["role"].to_list() == [None, "WR1", "WR1"]
+    assert log["slot"].to_list() == [None, None, "SNF"]
+    assert log["fantasy_points"].to_list() == [7.0, 0.0, 10.0]
+    assert log["targets"].to_list() == [0.0, 0.0, 6.0]

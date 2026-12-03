@@ -1,0 +1,114 @@
+/* All custom CSS for the app (loaded once in streamlit_app.py). Neutral surfaces only:
+   team colors appear as border accents, never as text backgrounds.
+   The theme follows the OS setting, so dark-mode colors use prefers-color-scheme. */
+
+:root {
+  --up: #1a7f37;
+  --down: #cf222e;
+  --muted: rgba(49, 51, 63, 0.6);
+  --line: rgba(49, 51, 63, 0.15);
+  --red-bg: rgba(207, 34, 46, 0.12);
+  --orange-bg: rgba(219, 109, 40, 0.14);
+  --orange: #bc4c00;
+  --yellow-bg: rgba(212, 167, 44, 0.18);
+  --yellow: #7d5e00;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --up: #3fb950;
+    --down: #ff6b6b;
+    --muted: rgba(250, 250, 250, 0.6);
+    --line: rgba(250, 250, 250, 0.15);
+    --red-bg: rgba(255, 107, 107, 0.16);
+    --orange-bg: rgba(255, 166, 87, 0.16);
+    --orange: #ffa657;
+    --yellow-bg: rgba(227, 179, 65, 0.18);
+    --yellow: #e3b341;
+  }
+}
+
+/* Tabular figures so numbers line up. */
+[data-testid="stMarkdownContainer"], [data-testid="stCaptionContainer"] {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Team logo + abbr; underline = team color (dark-safe variant in dark mode). */
+.team {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding-bottom: 2px;
+}
+.team img { object-fit: contain; }
+.team.underline { border-bottom: 4px solid var(--c-light); }
+@media (prefers-color-scheme: dark) {
+  .team.underline { border-bottom-color: var(--c-dark); }
+}
+
+/* Slate card team line with 4px team-color edges. */
+.matchup {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.25rem 0.75rem;
+  max-width: 16rem;
+  border-left: 4px solid var(--away-light);
+  border-right: 4px solid var(--home-light);
+}
+@media (prefers-color-scheme: dark) {
+  .matchup { border-left-color: var(--away-dark); border-right-color: var(--home-dark); }
+}
+.matchup .at { opacity: 0.6; }
+
+/* Game / player page title line. */
+.game-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: 1.5rem;
+}
+
+/* HTML tables (matchup grid, injuries, splits, prime/normal card).
+   Never wrap into stacked lines: scroll sideways on narrow screens instead. */
+.scroll { overflow-x: auto; margin-bottom: 0.5rem; }
+table.grid {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+  border: none;
+}
+table.grid th, table.grid td {
+  padding: 0.3rem 0.5rem;
+  border: none;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+  text-align: left;
+  vertical-align: middle;
+}
+table.grid th { color: var(--muted); font-weight: 600; font-size: 0.8rem; }
+table.grid .num { text-align: right; }
+table.grid a { color: inherit; text-decoration: underline; text-decoration-color: var(--line); }
+table.grid tr.sub td { color: var(--muted); font-size: 0.8rem; padding-top: 0; padding-left: 1.2rem; }
+table.grid tr.has-sub td { border-bottom: none; }
+table.grid tr.backup td, table.grid tr.backup a, table.grid tr.backup .edge { color: var(--muted); }
+table.grid tr.backup td:first-child { padding-left: 1.2rem; }
+table.wrap td { white-space: normal; min-width: 6rem; }
+
+.edge.up { color: var(--up); }
+.edge.down { color: var(--down); }
+.edge.flat { color: var(--muted); }
+
+.pill {
+  display: inline-block;
+  padding: 0 0.4rem;
+  border-radius: 0.5rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.pill.out { color: var(--down); background: var(--red-bg); }
+.pill.doubtful { color: var(--orange); background: var(--orange-bg); }
+.pill.questionable { color: var(--yellow); background: var(--yellow-bg); }
+.flag { color: var(--orange); }

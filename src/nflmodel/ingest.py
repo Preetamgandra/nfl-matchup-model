@@ -102,6 +102,25 @@ def load_injuries(season=None, refresh=False):
     return load_cached("injuries", nflreadpy.load_injuries, season, refresh)
 
 
+def load_teams(season=None, refresh=False):
+    """Team names, colors and logos (nflverse teams_colors_logos), one row per
+    team that plays in `season`'s schedule.
+
+    Columns include team_abbr, team_name, team_color, team_color2, team_logo_espn,
+    team_wordmark. The source also has old abbreviations (OAK, SD, STL, LAR);
+    those are dropped so it joins cleanly on schedule abbreviations.
+    """
+    season = _season_or_current(season)
+    teams = load_cached("teams", lambda _season: nflreadpy.load_teams(), season, refresh)
+    return season_teams(teams, load_schedules(season))
+
+
+def season_teams(teams, schedules):
+    """Rows of `teams` whose team_abbr appears as home or away team in `schedules`."""
+    abbrs = pl.concat([schedules["home_team"], schedules["away_team"]]).unique()
+    return teams.filter(pl.col("team_abbr").is_in(abbrs.to_list())).sort("team_abbr")
+
+
 def cached_at(name, season, raw_dir=RAW_DIR):
     """When data/raw/<name>_<season>.parquet was downloaded (None if missing)."""
     path = Path(raw_dir) / f"{name}_{season}.parquet"
@@ -144,6 +163,7 @@ LOADERS = {
     "depth_charts": load_depth_charts,
     "rosters_weekly": load_rosters_weekly,
     "injuries": load_injuries,
+    "teams": load_teams,
 }
 
 

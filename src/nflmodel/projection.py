@@ -3,8 +3,8 @@
 Three approaches (compared in backtest.py):
 - baseline:   the player's season-to-date fantasy pts per game.
 - in_role:    his pts/game in games at this role or a higher one at the same
-              position (RB2 counts RB1 games), padded with the league avg for the
-              role up to IN_ROLE_MIN_GAMES games. Fixes backups moving up to
+              position (RB2 counts RB1 games), padded with his own season avg up
+              to IN_ROLE_MIN_GAMES games. Fixes backups moving up to
               starter, whose season avg is mostly backup games.
 - matchup:    baseline x (defense allowed to his role / league avg to that role),
               shrunk toward 1 when the defense has played few games:
@@ -38,14 +38,16 @@ import polars as pl
 
 from nflmodel import defense, ingest, injuries, matchups, primetime
 
-IN_ROLE_MIN_GAMES = 3  # fewer in-role games than this -> pad with the league avg
+IN_ROLE_MIN_GAMES = 3  # fewer in-role games than this -> pad with his season avg
 APPROACHES = ["baseline", "in_role", "matchup", "regression"]
 # Chosen from the backtest (`uv run python -m nflmodel.backtest`), not assumed.
 # At the time of writing (end-to-end MAE, PPR): the matchup adjustment was worse in
 # 2025 and 2026; the regression (plain OLS) tied in 2026 and was slightly better in
-# 2025; the in-role average was worse overall and even for backups moving up
-# (it over-projects them). So the simple, explainable season average stays.
-DEFAULT_APPROACH = "baseline"
+# 2025; the in-role average was worse than the season average (MAE 5.91 vs 5.69
+# in 2026, 5.95 vs 5.64 in 2025; it over-projects backups moving up). The user
+# chose the in-role average anyway, so a backup moving up is judged on his games
+# in that role.
+DEFAULT_APPROACH = "in_role"
 
 # One-line description of each approach for the report footnote.
 APPROACH_TEXT = {
@@ -54,7 +56,7 @@ APPROACH_TEXT = {
                 "a regression was only slightly better in one of two seasons, so the plain "
                 "average is used.",
     "in_role": "his pts per game in games he held this role or a higher one at his position, "
-               f"padded with the league avg for the role up to {IN_ROLE_MIN_GAMES} games "
+               f"padded with his season avg up to {IN_ROLE_MIN_GAMES} games "
                "(so a backup moving up isn't judged on his backup games).",
     "matchup": "season avg x (what this defense allows to his role / league avg), "
                "shrunk toward the league avg for defenses with few games.",
@@ -220,13 +222,14 @@ def build_features(targets, log, role_stats, schedules):
         pl.col("def_games").fill_null(0),
         pl.col("def_allowed").fill_null(pl.col("league_avg")),
     )
-    # In-role avg, padded with the league avg up to IN_ROLE_MIN_GAMES games:
-    # 1 game at 8 pts as QB1, league avg 16 -> (8 + 2 x 16) / 3 = 13.3.
+    # In-role avg, padded with his own season avg up to IN_ROLE_MIN_GAMES games:
+    # 1 game at 8 pts as QB1, season avg 2.7 -> (8 + 2 x 2.7) / 3 = 4.5.
+    # (Padding with the league avg for the role over-projected more in the backtest.)
     in_games = pl.col("in_role_games").fill_null(0).cast(pl.Int64)  # len() is unsigned
     in_points = pl.col("in_role_points").fill_null(0.0)
     padding = (IN_ROLE_MIN_GAMES - in_games).clip(lower_bound=0)
     features = features.with_columns(
-        ((in_points + padding * pl.col("league_avg")) / (in_games + padding)).alias("role_avg"),
+        ((in_points + padding * pl.col("player_avg")) / (in_games + padding)).alias("role_avg"),
         in_games.alias("in_role_games"),
     )
     features = features.with_columns(

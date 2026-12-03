@@ -1,8 +1,13 @@
-"""Smoke test for app/streamlit_app.py with Streamlit's AppTest (no network)."""
+"""Smoke tests for the Streamlit app (app/streamlit_app.py + app/pages/) with AppTest.
+
+requests.get is patched, so the Game page's forecast never hits the network.
+"""
 
 from pathlib import Path
 
 import nflreadpy
+import polars as pl
+import pytest
 import requests
 from streamlit.testing.v1 import AppTest
 
@@ -10,22 +15,123 @@ from nflmodel import ingest, report
 from test_report import fake_get
 
 APP = Path(__file__).resolve().parents[1] / "app" / "streamlit_app.py"
+GAME_ID = "2026_13_HOU_PIT"
 
 
-def test_app_runs_default_week_and_shows_game_header(monkeypatch):
+@pytest.fixture
+def app(monkeypatch):
     monkeypatch.setattr(requests, "get", fake_get)  # build_report looks this up at call time
-    app = AppTest.from_file(str(APP), default_timeout=120)
+    return AppTest.from_file(str(APP), default_timeout=120)
+
+
+def all_text(app):
+    """Every markdown/caption/badge/subheader string on the page."""
+    parts = []
+    for kind in ["markdown", "caption", "subheader", "info", "warning"]:
+        parts += [element.value for element in getattr(app, kind)]
+    parts += [str(element.proto) for element in app.get("badge")]
+    parts += [element.proto.label for element in app.get("page_link")]
+    return "\n".join(parts)
+
+
+def test_slate_shows_a_card_per_game_for_current_week(app):
     app.run()
     assert not app.exception
+    season, week = nflreadpy.get_current_season(), nflreadpy.get_current_week()
+    assert app.sidebar.number_input[0].value == season
+    assert app.sidebar.selectbox[0].value == week
+    assert app.subheader[0].value == f"Week {week} · {season} · PPR"
 
-    week = app.sidebar.selectbox[0].value
-    assert week == nflreadpy.get_current_week()
+    games = ingest.load_schedules(season).filter(pl.col("week") == week, pl.col("game_type") == "REG")
+    open_links = [link for link in app.get("page_link") if link.proto.label == "Open →"]
+    assert len(open_links) == games.height
+    assert any(GAME_ID in str(link.proto) for link in open_links)  # link carries ?game=
+    text = all_text(app)
+    assert "SNF" in text  # HOU @ PIT is Sunday night
+    assert app.query_params["week"] == str(week)
 
-    game_id = app.selectbox[0].value
-    game = ingest.load_schedules().filter(game_id=game_id).row(0, named=True)
-    assert game["week"] == week
-    assert app.title[0].value.startswith(f"{game['away_team']} @ {game['home_team']}")
-    assert any("Weather" in info.value for info in list(app.info) + list(app.warning))
-    assert len(app.dataframe) >= 2  # team table + at least one position tab
-    assert len(app.tabs) == len(report.POSITION_GROUPS)
-    assert any(header.value == "Injuries" for header in app.subheader)
+
+def test_game_page_shows_every_section(app):
+    app.query_params["game"] = GAME_ID
+    app.run().switch_page("pages/game.py")
+    app.run()
+    assert not app.exception
+    text = all_text(app)
+
+    assert "HOU @ PIT — 2026 Week 13" in text
+    assert "Sun Dec 6, 8:20 PM ET" in text
+    assert "40°F · 5 mph" in text  # weather chip from the (fake) forecast numbers
+    assert "Injuries" in text and "PIT — " in "\n".join(e.label for e in app.expander)
+    assert "Aaron Rodgers" in text  # PIT QB listed OUT, only in the Injuries panel
+
+    tab_labels = [tab.label for tab in app.tabs]
+    assert tab_labels == list(report.POSITION_GROUPS)
+    for role in ["QB1", "RB1", "RB2", "WR1", "WR2", "WR3", "TE1"]:
+        assert f"<td class=\"\">{role}</td>" in text, role
+    assert "Rush " in text and " car · " in text and "Rec " in text and " tgt · " in text  # RB subline
+    assert "Primetime splits — this game is SNF" in text
+    assert "player?season=2026" in text and 'target="_self"' in text  # player links in the grid
+    assert "Takeaways" in text
+    assert "Footnotes & caveats" in [e.label for e in app.expander]
+    for line in ["1 = fewest allowed", "Pass yards are gross", "Game-day inactives",
+                 "Typical miss"]:
+        assert line in text, line
+
+
+def test_player_page_shows_split_and_game_log(app):
+    data = report.build_report(GAME_ID, get=fake_get)
+    rb1 = data.positions["RB"].filter(pl.col("team") == "PIT", pl.col("role") == "RB1").row(0, named=True)
+    app.query_params.update({"player": rb1["player_id"], "team": "PIT", "game": GAME_ID})
+    app.run().switch_page("pages/player.py")
+    app.run()
+    assert not app.exception
+    text = all_text(app)
+    assert rb1["player"] in text
+    assert "Proj this game:" in text
+    assert "Primetime vs normal" in text and "Primetime · " in text and "Normal · " in text
+    assert "Game log" in text
+    log = app.dataframe[-1].value
+    assert {"Wk", "Opp", "Role", "Fpts"} <= set(log.columns)
+    assert len(log) > 0
+
+
+def test_game_page_without_game_says_pick_a_game(app):
+    app.run().switch_page("pages/game.py")
+    app.run()
+    assert not app.exception
+    assert any("Pick a game" in info.value for info in app.info)
+
+
+def test_edge_text_agrees_with_color_near_cutoff():
+    import sys
+    sys.path.insert(0, str(APP.parent))
+    import components
+
+    assert components.edge_parts(0.24) == ("▲ +24%", "up")
+    assert components.edge_parts(-0.15) == ("▼ -15%", "down")
+    assert components.edge_parts(-0.146) == ("≈ -14.6%", "flat")  # not "-15%" in gray
+    assert components.edge_parts(0.05) == ("≈ +5%", "flat")
+    assert components.edge_parts(None) == ("n/a", "flat")
+
+
+def test_dark_team_colors_get_a_visible_dark_mode_accent():
+    import sys
+    sys.path.insert(0, str(APP.parent))
+    import components
+
+    teams = {"HOU": {"team_color": "#03202F", "team_color2": "#A71930"},
+             "BLK": {"team_color": "#000000", "team_color2": "#101010"},
+             "KC": {"team_color": "#E31837", "team_color2": "#FFB612"}}
+    assert components.team_colors("HOU", teams) == ("#03202F", "#A71930")
+    assert components.team_colors("BLK", teams)[1] != "#000000"  # lightened
+    assert components.team_colors("KC", teams) == ("#E31837", "#E31837")
+
+
+def test_game_page_flags_missing_role_and_unrecorded_weather(app):
+    app.query_params.update({"game": "2026_12_SEA_SF", "week": "12"})
+    app.run().switch_page("pages/game.py")
+    app.run()
+    assert not app.exception
+    text = all_text(app)
+    assert "Not recorded" in text  # final game, schedule has no temp/wind
+    assert "SF: no QB1 in data (see Injuries)." in text

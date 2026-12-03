@@ -106,10 +106,10 @@ def test_in_role_average_counts_higher_roles_and_pads_short_samples():
     # As WR2 his WR1 games count too (higher role, same position).
     row = features_for(history, [(5, "KC", "DEN", "WR2", "kc_wr")]).row(0, named=True)
     assert row["in_role_games"] == 4
-    # Week 2: one game (10 pts) -> padded with 2 x the league avg for the role.
+    # Week 2: one game (10 pts) -> padded with 2 x his own season avg.
     row = features_for(history, [(2, "KC", "DEN", "WR1", "kc_wr")]).row(0, named=True)
     assert row["in_role_games"] == 1
-    assert row["role_avg"] == pytest.approx((10 + 2 * row["league_avg"]) / 3)
+    assert row["role_avg"] == pytest.approx((10 + 2 * row["player_avg"]) / 3)
 
 
 def test_projection_starred_when_few_games_in_role():
@@ -226,8 +226,8 @@ def test_metrics_and_best_approach():
                             "pred_in_role": [14.0, 13.0],
                             "pred_matchup": [12.0, 8.0], "pred_regression": [15.0, 12.0]})
     assert backtest.best_approach(results) == "baseline"  # tie with matchup -> simpler one
-    assert backtest.typical_miss(results, 5) == (pytest.approx(2.0), 4, 4)
-    assert backtest.typical_miss(results, 4) is None  # nothing before week 4
+    assert backtest.typical_miss(results, 5, "baseline") == (pytest.approx(2.0), 4, 4)
+    assert backtest.typical_miss(results, 4, "baseline") is None  # nothing before week 4
 
 
 def test_toy_backtest_week_predictions():
@@ -295,7 +295,7 @@ def test_report_footnote_with_and_without_backtest():
     assert "No backtest weeks before week 6" in report.projection_footnote(None, game)
     results = pl.DataFrame({"eval": ["end_to_end"] * 3, "week": [4, 5, 6],
                             "fantasy_points": [10.0, 10.0, 0.0], "pred_baseline": [12.0, 13.0, 50.0]})
-    note = report.projection_footnote(results, game)
+    note = report.projection_footnote(results, game, approach="baseline")
     assert "±2.5 pts" in note and "2026 weeks 4-5" in note  # week 6 itself is not used
 
 
@@ -303,7 +303,12 @@ def test_real_report_shows_projection_for_every_holder():
     data = report.build_report("2026_13_HOU_PIT", get=fake_get)
     fantasy = pl.concat(data.positions.values()).filter(pl.col("stat") == "fantasy_points")
     assert fantasy["projection"].null_count() == 0
-    # Default approach is the baseline: projection = season-to-date avg.
-    assert fantasy["projection"].to_list() == pytest.approx(fantasy["player_avg"].to_list())
+    # Default approach is the in-role avg: a player who held this exact top role in
+    # every game he played (e.g. QB1 11 of 11) is projected at his season avg.
+    always_in_role = fantasy.filter(pl.col("role").str.ends_with("1"),
+                                    pl.col("games_in_role") == pl.col("player_games"))
+    assert always_in_role.height > 0
+    assert always_in_role["projection"].to_list() == pytest.approx(
+        always_in_role["player_avg"].to_list())
     text = report.render_text(data)
     assert "Proj pts" in text and "Proj pts = projection" in text

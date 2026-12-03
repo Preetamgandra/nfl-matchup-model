@@ -15,7 +15,7 @@ import sys
 
 import polars as pl
 
-from nflmodel import defense
+from nflmodel import defense, primetime
 
 # Projected role-holders are picked from the team's most recent games only,
 # so a player who got hurt weeks ago isn't still listed as the starter.
@@ -110,6 +110,48 @@ def player_games(clean_stats, role_stats, team, player_id, through_week):
     ).select(columns).unique("game_id")
     missing = role_games.join(stats, on="game_id", how="anti")
     return pl.concat([stats, missing.cast(stats.schema)])
+
+
+def player_game_log(clean_stats, role_stats, flagged_games, player_id, through_week):
+    """Every game `player_id` played through `through_week`, for ANY team
+    (traded players keep both teams' games). Newest first.
+
+    Same games as player_games: his player_stats rows, plus role games with no
+    stats row (zeros). Columns: season, week, game_id, team, opponent, is_home,
+    player_name, position, role (null if he held no tracked role), is_primetime,
+    slot, and every defense.STAT_COLUMNS stat (fantasy_points in the scoring
+    `clean_stats` was built with).
+    `flagged_games` = primetime.flag_primetime(schedules).
+    """
+    keys = ["season", "week", "game_id", "team", "opponent", "player_name", "position"]
+    stats = clean_stats.filter(
+        pl.col("player_id") == player_id, pl.col("week") <= through_week
+    ).select(
+        "season", "week", "game_id", "team", pl.col("opponent_team").alias("opponent"),
+        pl.col("player_display_name").alias("player_name"), "position", *defense.STAT_COLUMNS,
+    )
+    held = role_stats.filter(pl.col("player_id") == player_id, pl.col("week") <= through_week)
+    role_only = held.with_columns(pl.lit(None, dtype=pl.String).alias("position")).select(
+        keys + defense.STAT_COLUMNS).unique("game_id")
+    missing = role_only.join(stats, on="game_id", how="anti")
+    games = pl.concat([stats, missing.cast(stats.schema)])
+
+    # One role per game (a player holds at most one; sort keeps it deterministic).
+    game_roles = held.sort("role").unique("game_id", keep="first").select("game_id", "role")
+    slots = flagged_games.select("game_id", "home_team", "is_primetime", "slot")
+    games = games.join(game_roles, on="game_id", how="left").join(slots, on="game_id", how="left")
+    games = games.with_columns((pl.col("team") == pl.col("home_team")).alias("is_home"))
+    order = keys[:5] + ["is_home", "player_name", "position", "role", "is_primetime", "slot"]
+    return games.select(order + defense.STAT_COLUMNS).sort("season", "week", descending=True)
+
+
+def load_player_game_log(player_id, season=None, scoring=defense.PPR, through_week=None):
+    """player_game_log from the cached data; through_week defaults to the last completed week."""
+    schedules, clean, role_stats, _ = defense.load_inputs(season, scoring)
+    if through_week is None:
+        through_week = defense.last_completed_week(schedules)
+    flagged = primetime.flag_primetime(schedules)
+    return player_game_log(clean, role_stats, flagged, player_id, through_week)
 
 
 def pct_vs_league(value, league_avg):

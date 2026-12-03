@@ -306,3 +306,19 @@ def test_real_past_week_report_has_no_leakage(monkeypatch, tmp_path):
 
     assert "weeks 1-7 only" in full
     assert truncated == full
+
+
+def test_header_carries_weather_numbers_and_slot_code():
+    header = report.build_header(toy_game(is_primetime=True), NO_WEATHER)
+    assert header["temp_f"] == 50.0 and header["wind_mph"] == 5.0
+    assert header["precip_pct"] is None and header["roof"] == "outdoors"
+    assert header["weather_source"] == "test"
+    assert header["slot_code"] == "SNF" and header["slot"] == "SNF (primetime)"
+
+
+def test_real_report_has_typical_miss_when_backtest_saved():
+    data = report.build_report("2026_13_HOU_PIT", get=fake_get)
+    assert data.header["temp_f"] == 40 and data.header["wind_mph"] == 5
+    assert data.header["precip_pct"] == 10
+    if report.backtest.load_results(2026, "ppr") is not None:
+        assert data.typical_miss is not None and data.typical_miss > 0

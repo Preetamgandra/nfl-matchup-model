@@ -157,3 +157,17 @@ def test_every_team_game_has_an_rb_snap_row(data):
     rb_team_games = snaps.filter(pl.col("position") == "RB").select("game_id", "team").unique()
     missing = all_team_games.join(rb_team_games, on=["game_id", "team"], how="anti")
     assert missing.height == 0, f"team-games with no RB:\n{missing}"
+
+
+def test_season_teams_drops_old_abbreviations():
+    teams = pl.DataFrame({"team_abbr": ["KC", "OAK", "LV", "STL"], "team_color": ["a", "b", "c", "d"]})
+    schedules = pl.DataFrame({"home_team": ["KC"], "away_team": ["LV"]})
+    assert ingest.season_teams(teams, schedules)["team_abbr"].to_list() == ["KC", "LV"]
+
+
+def test_load_teams_has_32_current_teams_with_colors(data):
+    teams = data["teams"]
+    assert teams.height == 32
+    assert teams["team_abbr"].n_unique() == 32
+    for column in ["team_color", "team_color2", "team_logo_espn"]:
+        assert teams[column].null_count() == 0, column

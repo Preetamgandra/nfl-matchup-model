@@ -56,7 +56,7 @@ SMALL = defense.SMALL_SAMPLE_GAMES
 
 @dataclass
 class Report:
-    header: dict  # title, kickoff, slot, is_primetime, weather_note, weather_flags
+    header: dict  # title, kickoff, slot, is_primetime, weather note/flags + numbers
     scoring: str  # "ppr" / "half" / "standard"
     through_week: int  # stats use weeks 1..through_week of the game's season
     message: str | None = None  # e.g. week-1 "no prior games" (tables are then empty)
@@ -68,6 +68,8 @@ class Report:
     injuries: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
     footnotes: list = field(default_factory=list)
+    # Backtest mean absolute error of Proj pts before this week (None = no backtest).
+    typical_miss: float | None = None
 
 
 # ---------- game lookup ----------
@@ -119,8 +121,15 @@ def build_header(game, weather_info):
         "kickoff": kickoff_text(game),
         "slot": slot,
         "is_primetime": game["is_primetime"],
+        "slot_code": game["slot"],  # "TNF" / "SNF" / "MNF" / "Other primetime" / None
         "weather_note": weather_info["note"],
         "weather_flags": weather_info["flags"],
+        # Raw numbers for the dashboard chip (None = unknown / indoors).
+        "temp_f": weather_info.get("temp_f"),
+        "wind_mph": weather_info.get("wind_mph"),
+        "precip_pct": weather_info.get("precip_pct"),
+        "roof": weather_info.get("roof"),
+        "weather_source": weather_info.get("source"),
     }
 
 
@@ -276,9 +285,8 @@ def projection_footnote(backtest_results, game, approach=projection.DEFAULT_APPR
     mae, first, last = miss
     return (text + f" Typical miss ±{mae:.1f} pts (backtest mean absolute error, "
             f"{game['season']} weeks {first}-{last}, incl. projected players who didn't play). "
-            f"Proj pts* = fewer than {SMALL} games in this role: likely off, e.g. a backup "
-            "moving up is projected from his backup games (an in-role average tested worse "
-            "in the backtest, so it isn't used).")
+            f"Proj pts* = fewer than {SMALL} games in this role: partly based on his other "
+            "games, so less reliable.")
 
 
 def build_footnotes(through_week, season, injury_line=None):
@@ -370,6 +378,9 @@ def build_report_data(game, clean, role_stats, team_games, splits, weather_info,
     report.footnotes = build_footnotes(data_week, game["season"], injury_line)
     if projection_data is not None:
         report.footnotes.append(projection_footnote(projection_data["backtest"], game))
+        if projection_data["backtest"] is not None:
+            miss = backtest.typical_miss(projection_data["backtest"], game["week"])
+            report.typical_miss = miss[0] if miss else None
     return report
 
 
