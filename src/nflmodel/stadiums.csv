@@ -1,0 +1,42 @@
+stadium_id,name,lat,lon,roof_type
+ATL97,Mercedes-Benz Stadium,33.7556,-84.4000,retractable
+BAL00,M&T Bank Stadium,39.2781,-76.6228,outdoors
+BOS00,Gillette Stadium,42.0910,-71.2640,outdoors
+BUF00,Highmark Stadium,42.7731,-78.7922,outdoors
+CAR00,Bank of America Stadium,35.2258,-80.8528,outdoors
+CHI98,Soldier Field,41.8623,-87.6167,outdoors
+CIN00,Paycor Stadium,39.0950,-84.5160,outdoors
+CLE00,Huntington Bank Field,41.5061,-81.6994,outdoors
+DAL00,AT&T Stadium,32.7478,-97.0928,retractable
+DEN00,Empower Field at Mile High,39.7439,-105.0200,outdoors
+DET00,Ford Field,42.3400,-83.0456,dome
+FRA00,Deutsche Bank Park (Frankfurt),50.0681,8.6458,retractable
+GER00,Allianz Arena (Munich),48.2188,11.6248,outdoors
+GNB00,Lambeau Field,44.5014,-88.0622,outdoors
+HOU00,NRG Stadium,29.6847,-95.4108,retractable
+IND00,Lucas Oil Stadium,39.7601,-86.1638,retractable
+JAX00,EverBank Stadium,30.3239,-81.6375,outdoors
+KAN00,Arrowhead Stadium,39.0489,-94.4839,outdoors
+LAX01,SoFi Stadium,33.9530,-118.3390,dome
+LON00,Wembley Stadium (London),51.5556,-0.2794,outdoors
+LON02,Tottenham Hotspur Stadium (London),51.6044,-0.0664,outdoors
+MAD01,Santiago Bernabeu (Madrid),40.4531,-3.6884,retractable
+MEL00,Melbourne Cricket Ground,-37.8200,144.9833,outdoors
+MEX00,Estadio Banorte / Azteca (Mexico City),19.3030,-99.1505,outdoors
+MIA00,Hard Rock Stadium,25.9581,-80.2389,outdoors
+MIN01,U.S. Bank Stadium,44.9740,-93.2580,dome
+MUN01,Allianz Arena (Munich),48.2188,11.6248,outdoors
+NAS00,Nissan Stadium,36.1664,-86.7714,outdoors
+NOR00,Caesars Superdome,29.9508,-90.0811,dome
+NYC01,MetLife Stadium,40.8136,-74.0744,outdoors
+PAR00,Stade de France (Paris),48.9244,2.3600,outdoors
+PHI00,Lincoln Financial Field,39.9008,-75.1675,outdoors
+PHO00,State Farm Stadium,33.5280,-112.2630,retractable
+PIT00,Acrisure Stadium,40.4467,-80.0158,outdoors
+RIO00,Maracana (Rio de Janeiro),-22.9122,-43.2303,outdoors
+SAO00,Neo Quimica Arena (Sao Paulo),-23.5453,-46.4742,outdoors
+SEA00,Lumen Field,47.5952,-122.3316,outdoors
+SFO01,Levi's Stadium,37.4030,-121.9700,outdoors
+TAM00,Raymond James Stadium,27.9758,-82.5033,outdoors
+VEG00,Allegiant Stadium,36.0906,-115.1839,dome
+WAS00,Northwest Stadium,38.9078,-76.8644,outdoors

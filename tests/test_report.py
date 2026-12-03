@@ -1,0 +1,303 @@
+"""Tests for nflmodel.report. Toy data first, then real-cache checks (no network)."""
+
+from datetime import datetime, timedelta
+
+import polars as pl
+import pytest
+
+from nflmodel import defense, ingest, matchups, report, roles
+
+
+class FakeResponse:
+    def __init__(self, data):
+        self.data = data
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.data
+
+
+def fake_get(url, params=None, timeout=None):
+    """Open-Meteo stand-in: 40F, 5 mph wind, 10% precip for every hour asked."""
+    start = datetime.fromisoformat(params["start_hour"])
+    end = datetime.fromisoformat(params["end_hour"])
+    times = []
+    hour = start
+    while hour <= end:
+        times.append(hour.strftime("%Y-%m-%dT%H:%M"))
+        hour += timedelta(hours=1)
+    return FakeResponse({"hourly": {
+        "time": times,
+        "temperature_2m": [40.0] * len(times),
+        "wind_speed_10m": [5.0] * len(times),
+        "precipitation_probability": [10.0] * len(times),
+    }})
+
+
+NO_WEATHER = {"source": "test", "roof": "outdoors", "temp_f": 50.0, "wind_mph": 5.0,
+              "precip_pct": None, "flags": [], "note": "Outdoors: 50F, wind 5 mph."}
+
+
+def toy_game(week=3, is_primetime=False):
+    return {"game_id": f"2026_{week:02d}_KC_DEN", "season": 2026, "week": week,
+            "away_team": "KC", "home_team": "DEN", "gameday": "2026-09-20",
+            "gametime": "20:20", "is_primetime": is_primetime,
+            "slot": "SNF" if is_primetime else None}
+
+
+# ---------- game lookup ----------
+
+TOY_SCHEDULE = pl.DataFrame({
+    "season": [2026, 2026, 2026],
+    "week": [13, 13, 14],
+    "game_id": ["2026_13_BUF_NE", "2026_13_HOU_PIT", "2026_14_NE_BUF"],
+    "away_team": ["BUF", "HOU", "NE"],
+    "home_team": ["NE", "PIT", "BUF"],
+})
+
+
+def test_resolve_game_id_away_at_home_and_week():
+    assert report.resolve_game_id(TOY_SCHEDULE, "BUF@NE", 13) == "2026_13_BUF_NE"
+    assert report.resolve_game_id(TOY_SCHEDULE, " ne @ buf ", 14) == "2026_14_NE_BUF"
+
+
+def test_resolve_game_id_unknown_game_errors():
+    with pytest.raises(ValueError, match="No NE@BUF game in 2026 week 13.*BUF@NE, HOU@PIT"):
+        report.resolve_game_id(TOY_SCHEDULE, "NE@BUF", 13)  # home/away swapped
+    with pytest.raises(ValueError, match="AWAY@HOME"):
+        report.resolve_game_id(TOY_SCHEDULE, "BUF-NE", 13)
+
+
+def test_cli_unknown_game_prints_error(capsys):
+    assert report.main(["--game", "XXX@YYY", "--week", "13"]) == 1
+    assert "No XXX@YYY game" in capsys.readouterr().err
+
+
+def test_kickoff_text_and_label():
+    game = toy_game()
+    assert report.kickoff_text(game) == "Sun Sep 20, 8:20 PM ET"
+    assert report.game_label(game) == "KC @ DEN — Sun 8:20 PM ET"
+
+
+# ---------- week 1 ----------
+
+def test_week1_shows_message_not_empty_tables():
+    empty = pl.DataFrame(schema={"week": pl.Int64})
+    data = report.build_report_data(toy_game(week=1), empty, empty, empty, empty, NO_WEATHER)
+    assert "No prior games this season" in data.message
+    text = report.render_text(data)
+    assert "No prior games this season" in text
+    assert "KC @ DEN" in text and "Weather:" in text
+    assert "## QB" not in text
+
+
+# ---------- notes ----------
+
+def edge_row(role, def_allowed, player_games=6, games_in_role=6, def_games=6):
+    return matchups.matchup_row("KC", "DEN", role, f"p_{role}", player_games, "fantasy_points",
+                                player_avg=12, league_avg=10, def_games=def_games,
+                                def_allowed=def_allowed, def_rank=5, games_in_role=games_in_role)
+
+
+def test_matchup_notes_thresholds():
+    table = pl.DataFrame([
+        edge_row("RB1", 11.5),  # +15% -> favorable
+        edge_row("RB2", 11.4),  # +14% -> no note
+        edge_row("WR1", 8.5),   # -15% -> unfavorable
+        edge_row("WR2", 8.6),   # -14% -> no note
+    ])
+    notes = report.matchup_notes(table, "PPR")
+    assert len(notes) == 2
+    assert notes[0].startswith("Favorable: KC RB1 p_RB1")
+    assert "+15% vs league avg 10.0" in notes[0]
+    assert "1 = fewest allowed" in notes[0]
+    assert notes[1].startswith("Unfavorable: KC WR1 p_WR1")
+
+
+def test_matchup_note_says_avg_covers_all_roles():
+    table = pl.DataFrame([edge_row("RB2", 13.0, player_games=10, games_in_role=4)])
+    note = report.matchup_notes(table, "PPR")[0]
+    assert "covers all 10 games in any role; only 4 as RB2" in note
+    table = pl.DataFrame([edge_row("RB2", 13.0, player_games=10, games_in_role=5)])
+    assert "covers all" not in report.matchup_notes(table, "PPR")[0]
+
+
+def test_favorable_note_mentions_weak_player():
+    weak = matchups.matchup_row("KC", "DEN", "WR3", "p", 10, "fantasy_points",
+                                player_avg=4.0, league_avg=5.0, def_games=10,
+                                def_allowed=7.0, def_rank=30, games_in_role=8)
+    note = report.matchup_notes(pl.DataFrame([weak]), "PPR")[0]
+    assert note.startswith("Favorable") and "His own avg is -20% vs the league avg for WR3s" in note
+    strong = dict(weak, player_avg=6.0, def_allowed=3.0, def_rank=2,
+                  player_vs_league=0.2, defense_vs_league=-0.4)
+    note = report.matchup_notes(pl.DataFrame([strong]), "PPR")[0]
+    assert note.startswith("Unfavorable") and "His own avg is +20%" in note
+
+
+def toy_splits(rows):
+    """rows: (player, games_prime, games_normal, prime_pts, normal_pts)."""
+    return pl.DataFrame([
+        {"team": "KC", "role": "WR1", "player_id": name, "player_name": name,
+         "games_prime": gp, "games_normal": gn, "fantasy_points_prime": p,
+         "fantasy_points_normal": n, "fantasy_points_diff": p / n - 1,
+         "small_sample": gp < 3 or gn < 3}
+        for name, gp, gn, p, n in rows
+    ])
+
+
+def test_primetime_notes_thresholds():
+    splits = toy_splits([
+        ("big", 3, 3, 12.5, 10.0),      # +25%, exactly 3 games each -> note
+        ("small", 2, 10, 20.0, 10.0),   # +100% but only 2 primetime games -> no
+        ("close", 5, 10, 11.9, 10.0),   # +19% -> no
+        ("down", 4, 10, 7.0, 10.0),     # -30% -> note
+    ])
+    notes = report.primetime_notes(splits, "PPR")
+    assert len(notes) == 2
+    assert "down" in notes[0]  # biggest |diff| first
+    assert "big" in notes[1] and "(3 games)" in notes[1] and "+25%" in notes[1]
+
+
+def test_primetime_notes_only_for_primetime_games():
+    splits = toy_splits([("big", 5, 5, 20.0, 10.0)])
+    empty = pl.DataFrame([edge_row("RB1", 10.0)])
+    assert report.build_notes(empty, splits, NO_WEATHER, False, "PPR") == []
+    assert len(report.build_notes(empty, splits, NO_WEATHER, True, "PPR")) == 1
+
+
+def test_weather_notes():
+    assert report.weather_notes(NO_WEATHER) == []
+    windy = {**NO_WEATHER, "flags": ["windy (>= 15 mph)"]}
+    assert report.weather_notes(windy) == ["Weather flags: windy (>= 15 mph)."]
+
+
+# ---------- small-sample markers ----------
+
+def test_small_sample_markers():
+    table = pl.DataFrame([
+        edge_row("RB1", 12.0, player_games=2, games_in_role=2, def_games=6),
+        edge_row("RB2", 12.0, player_games=6, games_in_role=6, def_games=2),
+    ])
+    shown = report.format_role_table(table, "ppr")
+    assert shown["G (in role)"].to_list() == ["2 (2 as RB1)*", "6 (6 as RB2)"]
+    assert shown["Opp allows"].to_list() == ["12.0", "12.0*"]
+
+    shown = report.format_splits_table(toy_splits([("a", 2, 10, 12.0, 10.0)]), "ppr")
+    assert shown["Prime G"][0] == "2*"
+    assert shown["Normal G"][0] == "10"
+
+
+# ---------- toy full report ----------
+
+def test_toy_report_has_every_section():
+    from test_defense import toy_roles, toy_stats
+
+    stats = toy_stats([
+        ("g1", 1, "KC", "BUF", "a", {"fantasy_points": 10, "receptions": 2}),
+        ("g2", 2, "KC", "NE", "a", {"fantasy_points": 20, "receptions": 4}),
+        ("g1", 1, "BUF", "KC", "q", {"fantasy_points": 15, "attempts": 30}),
+    ])
+    weekly = toy_roles([("g1", 1, "KC", "BUF", "WR1", "a"), ("g2", 2, "KC", "NE", "WR1", "a")])
+    role_stats = defense.all_role_game_stats(weekly, stats)
+    team_games = pl.DataFrame({
+        "game_id": ["g1", "g1"], "week": [1, 1], "team": ["KC", "BUF"],
+        "opponent": ["BUF", "KC"], "rush_yards": [100.0, 80.0],
+        "pass_yards": [250.0, 200.0], "points": [24.0, 17.0],
+    })
+    splits = pl.DataFrame({
+        "player_id": ["a"], "games_prime": [1], "games_normal": [1],
+        "fantasy_points_prime": [10.0], "fantasy_points_normal": [20.0],
+        "fantasy_points_diff": [-0.5], "small_sample": [True],
+    })
+    data = report.build_report_data(toy_game(week=3), stats, role_stats, team_games,
+                                    splits, NO_WEATHER)
+    text = report.render_text(data)
+    for section in ["# KC @ DEN — 2026 Week 3", "Kickoff: Sun Sep 20, 8:20 PM ET — regular slot",
+                    "Weather: Outdoors", "## Team offense", "## WR", "## Primetime splits",
+                    "## Notes", "## Footnotes", "Injuries are not checked",
+                    "1 = fewest allowed", "Pass yards are gross", "D/ST"]:
+        assert section in text, section
+    assert data.through_week == 2
+
+
+# ---------- real cache (no network) ----------
+
+def test_real_scoring_switch_changes_fantasy_points():
+    ppr = report.build_report("2026_13_HOU_PIT", "ppr", get=fake_get)
+    standard = report.build_report("2026_13_HOU_PIT", "standard", get=fake_get)
+
+    def wr1(data, stat):
+        table = data.positions["WR"]
+        return table.filter(pl.col("role") == "WR1", pl.col("team") == "HOU",
+                            pl.col("stat") == stat)["player_avg"][0]
+
+    receptions = wr1(ppr, "receptions")
+    assert receptions > 0
+    # PPR - standard = 1 point per catch
+    assert wr1(ppr, "fantasy_points") - wr1(standard, "fantasy_points") == pytest.approx(receptions)
+    assert "fantasy pts (PPR)" in report.render_text(ppr)
+    assert "fantasy pts (Standard)" in report.render_text(standard)
+
+
+def test_real_report_renders_all_positions():
+    data = report.build_report("2026_13_HOU_PIT", get=fake_get)
+    text = report.render_text(data)
+    for section in ["## Team offense", "## QB", "## RB", "## WR", "## TE",
+                    "## Primetime splits — this game is SNF (primetime)", "## Notes", "## Footnotes"]:
+        assert section in text, section
+    assert "Forecast: 40F, wind 5 mph, 10% precip chance." in text
+    # RBs show both rushing and receiving work
+    rb_stats = set(data.positions["RB"]["stat"])
+    assert {"carries", "rushing_yards", "targets", "receptions", "receiving_yards"} <= rb_stats
+
+
+def test_real_past_week_report_has_no_leakage(monkeypatch, tmp_path):
+    """A week-8 report built from full data == one built from data cut at week 7."""
+    season = 2026
+    schedules = ingest.load_schedules(season)
+    game_id = schedules.filter(pl.col("week") == 8, pl.col("game_type") == "REG")["game_id"][0]
+    first_week8_day = schedules.filter(pl.col("week") == 8)["gameday"].min()
+
+    monkeypatch.setattr(roles, "PROCESSED_DIR", tmp_path)  # don't overwrite the real cache
+    monkeypatch.setattr(report.weather, "weather_for_game", lambda *args, **kwargs: NO_WEATHER)
+    full = report.render_text(report.build_report(game_id))
+
+    original = {name: getattr(ingest, name) for name in
+                ["load_schedules", "load_player_stats", "load_snap_counts",
+                 "load_rosters_weekly", "load_depth_charts"]}
+
+    def cut_by_week(name):
+        def loader(year=None, refresh=False):
+            df = original[name](year)
+            if year != season:
+                return df
+            return df.filter(pl.col("week") <= 7)
+        return loader
+
+    def cut_schedules(year=None, refresh=False):
+        df = original["load_schedules"](year)
+        if year != season:
+            return df
+        future = pl.col("week") >= 8
+        blank = [pl.when(future).then(None).otherwise(pl.col(c)).alias(c)
+                 for c in ["home_score", "away_score", "result", "total"]]
+        return df.with_columns(blank)
+
+    def cut_depth(year=None, refresh=False):
+        df = original["load_depth_charts"](year)
+        return df.filter(pl.col("dt") < first_week8_day)
+
+    monkeypatch.setattr(ingest, "load_schedules", cut_schedules)
+    monkeypatch.setattr(ingest, "load_player_stats", cut_by_week("load_player_stats"))
+    monkeypatch.setattr(ingest, "load_snap_counts", cut_by_week("load_snap_counts"))
+    monkeypatch.setattr(ingest, "load_rosters_weekly", cut_by_week("load_rosters_weekly"))
+    monkeypatch.setattr(ingest, "load_depth_charts", cut_depth)
+
+    # sanity: the cut really removed later weeks
+    assert ingest.load_player_stats(season)["week"].max() == 7
+    truncated = report.render_text(report.build_report(game_id))
+
+    assert "weeks 1-7 only" in full
+    assert truncated == full
