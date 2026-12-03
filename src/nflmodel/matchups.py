@@ -5,7 +5,8 @@ Edges are % vs. the league average allowed to that role:
 - player_vs_league  = (player_avg  - league_avg) / league_avg
 - defense_vs_league = (def_allowed - league_avg) / league_avg  (positive = soft defense)
 
-Injuries are not handled yet (Phase 6): the projected role-holder may be hurt.
+Injuries: this module projects from games only. report.py passes
+injury-adjusted holders (see injuries.py) via the `holders` arguments.
 
 Run `uv run python -m nflmodel.matchups 2026_13_KC_LA` to print one game.
 """
@@ -36,7 +37,7 @@ ROLE_STATS = {
 }
 
 
-def projected_role_holders(role_stats, team, through_week):
+def projected_role_holders(role_stats, team, through_week, exclude_ids=()):
     """Pick one player per role for `team` using weeks <= through_week.
 
     Only the team's last RECENT_GAMES games count (all games if that window
@@ -45,9 +46,16 @@ def projected_role_holders(role_stats, team, through_week):
     picked and count games in that role OR a higher one at the same position.
     Without this, one player can be both RB1 and RB2 (e.g. 6 games as RB1 and
     4 as RB2), and a teammate with 5 RB1 + 2 RB2 games would be dropped.
+
+    `exclude_ids`: players who can't play (injured/inactive). They are removed
+    before picking, so everyone behind them moves up one spot.
     """
     all_games = role_stats.filter(pl.col("team") == team, pl.col("week") <= through_week)
+    # The recent window is the team's last games, decided before removing anyone.
     recent_weeks = all_games["week"].unique().sort(descending=True).head(RECENT_GAMES)
+    if exclude_ids:
+        all_games = all_games.filter(~pl.col("player_id").is_in(list(exclude_ids)))
+        all_games = move_up_roles(all_games)
     recent_games = all_games.filter(pl.col("week").is_in(recent_weeks.to_list()))
 
     picked_ids = []
@@ -76,6 +84,18 @@ def projected_role_holders(role_stats, team, through_week):
     return pl.DataFrame(rows)
 
 
+def move_up_roles(games):
+    """Close the gaps left by removed players, per game and position.
+
+    If a game had WR1 = x (removed), WR2 = y, WR3 = z, it becomes WR1 = y,
+    WR2 = z. So a WR2 counts as a WR1 candidate in the games his WR1 is out.
+    """
+    position = pl.col("role").str.slice(0, 2)  # "WR2" -> "WR" (roles are 2 letters + digit)
+    level = pl.col("role").str.slice(2).cast(pl.Int64)
+    new_level = level.rank("ordinal").over(["game_id", position]).cast(pl.String)
+    return games.with_columns((position + new_level).alias("role"))
+
+
 def player_games(clean_stats, role_stats, team, player_id, through_week):
     """Every game the player played for `team` through `through_week` (any role).
 
@@ -100,12 +120,14 @@ def pct_vs_league(value, league_avg):
 
 
 def matchup_row(team, opponent, role, player_name, games, stat, player_avg,
-                league_avg, def_games, def_allowed, def_rank, games_in_role=None):
+                league_avg, def_games, def_allowed, def_rank, games_in_role=None,
+                player_id=None):
     return {
         "team": team,
         "opponent": opponent,
         "role": role,
         "player": player_name,
+        "player_id": player_id,  # None for TEAM rows
         "stat": stat,
         "player_avg": player_avg,
         "player_games": games,
@@ -119,14 +141,21 @@ def matchup_row(team, opponent, role, player_name, games, stat, player_avg,
         "player_vs_league": pct_vs_league(player_avg, league_avg),
         "defense_vs_league": pct_vs_league(def_allowed, league_avg),
         "small_sample": games < defense.SMALL_SAMPLE_GAMES or def_games < defense.SMALL_SAMPLE_GAMES,
+        "status": None,  # "Q" = questionable (set by role_rows from the holders table)
+        "if_sits": None,  # name of the Q player this backup row replaces
     }
 
 
-def role_rows(role_stats, clean_stats, team, opponent, through_week):
-    """Matchup rows for every role on one offense vs. `opponent` defense."""
+def role_rows(role_stats, clean_stats, team, opponent, through_week, holders=None, if_sits=None):
+    """Matchup rows for every role on one offense vs. `opponent` defense.
+
+    `holders` defaults to projected_role_holders(). An optional `status`
+    column ("Q") is copied to the rows. `if_sits` labels backup rows.
+    """
     allowed = defense.allowed_by_role(role_stats, through_week)
     league = defense.league_avg_by_role(role_stats, through_week)
-    holders = projected_role_holders(role_stats, team, through_week)
+    if holders is None:
+        holders = projected_role_holders(role_stats, team, through_week)
 
     rows = []
     for holder in holders.iter_rows(named=True):
@@ -143,14 +172,17 @@ def role_rows(role_stats, clean_stats, team, opponent, through_week):
         def_row = def_table.row(0, named=True) if def_table.height else None
 
         for stat in ROLE_STATS[role]:
-            rows.append(matchup_row(
+            row = matchup_row(
                 team, opponent, role, holder["player_name"], logs.height, stat,
                 logs[stat].mean(), league_row[stat],
                 def_row["games"] if def_row else 0,
                 def_row[stat] if def_row else None,
                 def_row[f"{stat}_rank"] if def_row else None,
-                games_in_role,
-            ))
+                games_in_role, holder["player_id"],
+            )
+            row["status"] = holder.get("status")
+            row["if_sits"] = if_sits
+            rows.append(row)
     return rows
 
 
@@ -178,15 +210,28 @@ def role_sort_key(role):
     return order.index(role)
 
 
-def build_matchup(role_stats, clean_stats, team_games, away_team, home_team, through_week):
-    """Long table: one row per (offense, role, stat) for both sides of a game."""
+def build_matchup(role_stats, clean_stats, team_games, away_team, home_team, through_week,
+                  holders=None, backups=None):
+    """Long table: one row per (offense, role, stat) for both sides of a game.
+
+    Optional injury inputs (from injuries.team_injury_view), keyed by team:
+    - holders[team]: projected holders to use instead of the default pick.
+    - backups[team]: list of (questionable player's name, holders if he sits);
+      their rows go after the team's normal rows with `if_sits` set.
+    """
+    holders = holders or {}
+    backups = backups or {}
     rows = []
     for team, opponent in [(away_team, home_team), (home_team, away_team)]:
         side = team_rows(team_games, team, opponent, through_week)
-        side += role_rows(role_stats, clean_stats, team, opponent, through_week)
+        side += role_rows(role_stats, clean_stats, team, opponent, through_week, holders.get(team))
         side.sort(key=lambda row: role_sort_key(row["role"]))
+        for name, backup_holders in backups.get(team, []):
+            side += role_rows(role_stats, clean_stats, team, opponent, through_week,
+                              backup_holders, if_sits=name)
         rows += side
-    return pl.DataFrame(rows)
+    # Scan every row for types: status/if_sits are often None for the first 100.
+    return pl.DataFrame(rows, infer_schema_length=None)
 
 
 def matchup_for_game(game_id, season=None, scoring=defense.PPR):

@@ -80,6 +80,28 @@ def pregame_depth_ranks(depth_charts, games):
     )
 
 
+def weekly_depth_ranks(depth_charts, games):
+    """Depth rank from the pre-2025 nflverse format (one chart per week,
+    `club_code`, `depth_team` = "1"/"2"/"3", no `dt` timestamp).
+
+    `games` has game_id, team, week. The week-W chart is the one published for
+    that week's game. Same output columns as pregame_depth_ranks.
+    """
+    charts = depth_charts.filter(
+        pl.col("game_type") == "REG",
+        pl.col("formation") == "Offense",
+        pl.col("position").is_in(list(ROLE_SLOTS)),
+        pl.col("gsis_id").is_not_null(),
+    ).select(
+        "week", pl.col("club_code").alias("team"), "gsis_id", "position",
+        pl.col("depth_team").cast(pl.Int64).alias("depth_rank"),
+    )
+    ranks = games.join(charts, on=["team", "week"], how="inner")
+    return ranks.group_by("game_id", "team", "gsis_id", "position").agg(
+        pl.col("depth_rank").min()
+    )
+
+
 # Hand-checked pfr -> gsis ids the roster and name matching can't find
 # (e.g. snap_counts says "Nathan Carter", player_stats says "Nate Carter").
 MANUAL_ID_FIXES = {
@@ -241,8 +263,13 @@ def build_weekly_roles(season=None):
         snaps, ingest.load_player_stats(season), ingest.load_rosters_weekly(season)
     )
 
-    games = players.select("game_id", "team").unique().join(kickoff_utc(schedules), on="game_id")
-    depth = pregame_depth_ranks(ingest.load_depth_charts(season), games)
+    games = players.select("game_id", "team", "week").unique().join(
+        kickoff_utc(schedules), on="game_id")
+    depth_charts = ingest.load_depth_charts(season)
+    if "dt" in depth_charts.columns:
+        depth = pregame_depth_ranks(depth_charts, games)
+    else:  # seasons before 2025 use the old weekly format
+        depth = weekly_depth_ranks(depth_charts, games)
     players = players.join(depth, left_on=["game_id", "team", "player_id", "position"],
                            right_on=["game_id", "team", "gsis_id", "position"], how="left")
 

@@ -418,6 +418,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "nflreadpy" },
+    { name = "numpy" },
     { name = "polars" },
     { name = "pyarrow" },
     { name = "pytest" },
@@ -428,6 +429,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "nflreadpy", specifier = ">=0.1.5" },
+    { name = "numpy", specifier = ">=2.5.5" },
     { name = "polars", specifier = ">=2.2.0" },
     { name = "pyarrow", specifier = ">=26.0.1" },
     { name = "pytest", specifier = ">=9.2.0" },

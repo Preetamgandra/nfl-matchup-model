@@ -29,6 +29,7 @@ src/nflmodel/
   matchups.py      # join offense role stats vs opponent defense allowed
   weather.py       # game weather note (historical + forecast)
   primetime.py     # primetime flag + player splits
+  injuries.py      # injury/inactive check on projected role-holders
   report.py        # build the per-game matchup report
 app/streamlit_app.py
 data/raw/  data/processed/
@@ -43,6 +44,9 @@ notebooks/         # scratch exploration only, never imported
 - `load_depth_charts()` — depth chart order (backup for role ranking)
 - `load_rosters_weekly()` — player positions/teams by week
 - `load_pbp()` — play-by-play, only if a stat isn't in player_stats
+- `load_injuries()` — weekly injury report: one row per player per week (`gsis_id`, `team`, `week`,
+  `report_status` Out/Doubtful/Questionable/null, `practice_status` = latest practice only,
+  `report_primary_injury`). No timestamp column.
 
 ## Core definitions (keep consistent everywhere)
 - **Role ranking (RB1, WR1, etc.)**: per team per week, rank players at a position by
@@ -51,6 +55,17 @@ notebooks/         # scratch exploration only, never imported
 - **Projected role-holder (for an upcoming game)**: from the team's last 4 games, the player
   with the most games in that role (lower roles like RB2/WR3 also count games at a higher role
   at the same position, and skip players already picked). Ties → most recent starter.
+- **Injury check (projected holders)**: for a week-W game use only the week-W injury report and
+  week-W roster `status` (never later weeks; stats stay through W-1).
+  - OUT: `report_status` Out, or roster status not ACT (RES = IR/PUP/NFI/suspended, DEV, CUT, ...),
+    or not on the team's week-W roster → removed; everyone behind him moves up one spot
+    (`projected_role_holders(exclude_ids=...)` closes the gap per game, then picks as usual).
+    Roster `INA` (game-day inactive) is ignored: it only exists after the fact.
+  - DOUBTFUL: removed like OUT, but listed in the report's Injuries section.
+  - QUESTIONABLE: kept as the holder, marked "(Q)", plus "if he sits" rows = the projection with
+    him excluded. Show injury + latest practice status. Never invent play probabilities.
+  - No designation → normal. If a team has no report (or no designations yet), say so; don't
+    imply players are healthy. Game-day inactives are not in the data (footnote it).
 - **Defense allowed to role**: for each defense, sum/avg the stats of the *opposing* player who
   held that role in each game. Report per game, plus league rank (1 = toughest).
 - **Matchup edge**: player's per-game avg vs. the league avg allowed to that role, compared with

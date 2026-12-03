@@ -216,7 +216,7 @@ def test_toy_report_has_every_section():
     text = report.render_text(data)
     for section in ["# KC @ DEN — 2026 Week 3", "Kickoff: Sun Sep 20, 8:20 PM ET — regular slot",
                     "Weather: Outdoors", "## Team offense", "## WR", "## Primetime splits",
-                    "## Notes", "## Footnotes", "Injuries are not checked",
+                    "## Notes", "## Footnotes", "Injuries are not checked",  # no injury_data passed
                     "1 = fewest allowed", "Pass yards are gross", "D/ST"]:
         assert section in text, section
     assert data.through_week == 2
@@ -266,14 +266,14 @@ def test_real_past_week_report_has_no_leakage(monkeypatch, tmp_path):
 
     original = {name: getattr(ingest, name) for name in
                 ["load_schedules", "load_player_stats", "load_snap_counts",
-                 "load_rosters_weekly", "load_depth_charts"]}
+                 "load_rosters_weekly", "load_depth_charts", "load_injuries"]}
 
-    def cut_by_week(name):
+    def cut_by_week(name, last_week=7):
         def loader(year=None, refresh=False):
             df = original[name](year)
             if year != season:
                 return df
-            return df.filter(pl.col("week") <= 7)
+            return df.filter(pl.col("week") <= last_week)
         return loader
 
     def cut_schedules(year=None, refresh=False):
@@ -287,12 +287,17 @@ def test_real_past_week_report_has_no_leakage(monkeypatch, tmp_path):
 
     def cut_depth(year=None, refresh=False):
         df = original["load_depth_charts"](year)
+        if year != season:  # earlier seasons (projection training data) are complete
+            return df
         return df.filter(pl.col("dt") < first_week8_day)
 
     monkeypatch.setattr(ingest, "load_schedules", cut_schedules)
     monkeypatch.setattr(ingest, "load_player_stats", cut_by_week("load_player_stats"))
     monkeypatch.setattr(ingest, "load_snap_counts", cut_by_week("load_snap_counts"))
-    monkeypatch.setattr(ingest, "load_rosters_weekly", cut_by_week("load_rosters_weekly"))
+    # The week-8 roster and injury report are published before week-8 games, so
+    # they may be used; anything from week 9 on must not change the report.
+    monkeypatch.setattr(ingest, "load_rosters_weekly", cut_by_week("load_rosters_weekly", 8))
+    monkeypatch.setattr(ingest, "load_injuries", cut_by_week("load_injuries", 8))
     monkeypatch.setattr(ingest, "load_depth_charts", cut_depth)
 
     # sanity: the cut really removed later weeks

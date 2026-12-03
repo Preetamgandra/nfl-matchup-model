@@ -54,6 +54,16 @@ if data.message:
     st.write(data.message)
     st.stop()
 
+if data.injuries:
+    st.subheader("Injuries")
+    messages, injury_rows = report.injury_lines(data)
+    if messages:
+        st.markdown("\n".join(messages))
+    if injury_rows:
+        st.dataframe(report.format_injury_table(injury_rows), hide_index=True)
+    st.caption("(Q) = questionable, may play. 'if he sits' rows in the position tabs "
+               "show who takes the role without him.")
+
 st.subheader("Team offense vs opponent defense (per game)")
 st.dataframe(report.format_team_table(data.team_table, scoring), hide_index=True)
 
@@ -62,6 +72,8 @@ for tab, (group, table) in zip(tabs, data.positions.items()):
     with tab:
         st.dataframe(report.format_role_table(table, scoring), hide_index=True,
                      height=35 * (table.height + 1) + 3)
+st.caption("Proj pts = projected fantasy pts (1 decimal; a projection, not a promise). "
+           "What it is and its typical miss: see Footnotes.")
 
 if header["is_primetime"]:
     st.subheader(f"Primetime splits — this game is {header['slot']}")

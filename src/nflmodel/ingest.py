@@ -1,6 +1,6 @@
 """Pull nflverse data with nflreadpy and cache it to data/raw/ as parquet.
 
-Run `uv run python -m nflmodel.ingest` to download all five datasets for the
+Run `uv run python -m nflmodel.ingest` to download all datasets for the
 current season and print row counts.
 
 Opponent columns (already provided by nflverse, no need to rebuild them):
@@ -10,6 +10,7 @@ Opponent columns (already provided by nflverse, no need to rebuild them):
 """
 
 import time
+from datetime import datetime
 from pathlib import Path
 
 import nflreadpy
@@ -89,6 +90,26 @@ def load_rosters_weekly(season=None, refresh=False):
     return load_cached("rosters_weekly", nflreadpy.load_rosters_weekly, season, refresh)
 
 
+def load_injuries(season=None, refresh=False):
+    """Weekly injury reports: one row per player per week (gsis_id, team, week,
+    report_status Out/Doubtful/Questionable or null, practice_status, injuries).
+
+    The feed updates during the week as teams file reports; the current-season
+    cache is refreshed after MAX_CACHE_AGE_HOURS like the other datasets.
+    Practice: only the latest entry of the week is kept (not Wed/Thu/Fri).
+    """
+    season = _season_or_current(season)
+    return load_cached("injuries", nflreadpy.load_injuries, season, refresh)
+
+
+def cached_at(name, season, raw_dir=RAW_DIR):
+    """When data/raw/<name>_<season>.parquet was downloaded (None if missing)."""
+    path = Path(raw_dir) / f"{name}_{season}.parquet"
+    if not path.exists():
+        return None
+    return datetime.fromtimestamp(path.stat().st_mtime)
+
+
 def check_opponents(df, schedules, opponent_col):
     """Return rows whose (game_id, team, opponent) doesn't match the schedule.
 
@@ -122,6 +143,7 @@ LOADERS = {
     "snap_counts": load_snap_counts,
     "depth_charts": load_depth_charts,
     "rosters_weekly": load_rosters_weekly,
+    "injuries": load_injuries,
 }
 
 

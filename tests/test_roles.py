@@ -133,6 +133,23 @@ def test_depth_chart_uses_latest_snapshot_strictly_before_kickoff():
     assert ranks["depth_rank"].to_list() == [2]
 
 
+def test_old_format_depth_chart_uses_that_weeks_offense_chart():
+    """Pre-2025 charts: one per week, depth_team "1"/"2", club_code for team."""
+    games = pl.DataFrame({"game_id": ["g5"], "team": ["KC"], "week": [5]})
+    depth_charts = pl.DataFrame({
+        "club_code": ["KC", "KC", "KC", "KC"],
+        "week": [4, 5, 5, 5],
+        "game_type": ["REG"] * 4,
+        "formation": ["Offense", "Offense", "Special Teams", "Offense"],
+        "position": ["WR", "WR", "WR", "WR"],
+        "gsis_id": ["p1", "p1", "p1", "p2"],
+        "depth_team": ["1", "2", "1", "1"],  # week 4 and the KR line must be ignored
+    })
+    ranks = roles.weekly_depth_ranks(depth_charts, games).sort("gsis_id")
+    assert ranks["gsis_id"].to_list() == ["p1", "p2"]
+    assert ranks["depth_rank"].to_list() == [2, 1]
+
+
 # ---------- season roles (toy data) ----------
 
 def make_weekly(rows):

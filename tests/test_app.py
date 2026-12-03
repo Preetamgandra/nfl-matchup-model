@@ -28,3 +28,4 @@ def test_app_runs_default_week_and_shows_game_header(monkeypatch):
     assert any("Weather" in info.value for info in list(app.info) + list(app.warning))
     assert len(app.dataframe) >= 2  # team table + at least one position tab
     assert len(app.tabs) == len(report.POSITION_GROUPS)
+    assert any(header.value == "Injuries" for header in app.subheader)

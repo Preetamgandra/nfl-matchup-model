@@ -65,6 +65,23 @@ Notes from Phase 5 review (later):
 - AppTest only covers the default path; add a scoring switch run.
 
 ## Phase 6 — Stretch
-- [ ] Simple projection model (e.g., regression on player avg + defense allowed + weather)
-- [ ] Backtest against actual results from earlier weeks
-- [ ] Injury/inactive check so a hurt RB1 doesn't show up
+- [x] Simple projection model (e.g., regression on player avg + defense allowed + weather)
+- [x] Backtest against actual results from earlier weeks (stats-reviewer passed)
+  Result: season avg (baseline) is the default. Defense adjustment worse in 2025+2026; OLS
+  regression tied 2026, slightly better 2025; in-role avg worse (over-projects promoted
+  backups by ~1.5-3 pts), so projections with < 3 in-role games are starred instead.
+  Review notes for later: `played` comes from the game log, so 35 of 88 "didn't play" rows
+  had snaps but no stats (MAE unaffected, labels off) -> use snap counts; team-games with no
+  projectable QB1 (backup never started) are missing from the backtest, so the typical miss
+  is slightly optimistic; per-role typical miss would be more useful than one number;
+  QB promoted-backup sample is tiny (6 games in 2 seasons), revisit in-role for QBs later.
+- [x] Injury/inactive check so a hurt RB1 doesn't show up (stats-reviewer passed)
+  (`injuries.py`, rules in AGENTS.md. Data notes: one practice
+  entry per week (latest), no feed timestamp (cache download time shown), week-W rosters_weekly
+  has INA only after games (ignored). Only ranked roles exist (QB1, RB1-2, WR1-3, TE1), so a
+  backup who never held one of them can't be projected; "missed last game, no designation" flag
+  skipped: needs snap counts to tell "missed" from "played, no stats".)
+  Review notes for later: practice-squad (DEV) holders are treated as OUT but can be called up
+  (consider Q-style handling); backtests see game-day rosters (Saturday call-ups/IR moves), so
+  they look slightly better than a mid-week live report; a role with no replacement (e.g. QB1
+  out, backup never started) disappears from its table with no line there, only in Injuries.

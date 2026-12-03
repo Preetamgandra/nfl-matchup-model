@@ -20,7 +20,7 @@ import nflreadpy
 import polars as pl
 import requests
 
-from nflmodel import defense, ingest, matchups, primetime, weather
+from nflmodel import backtest, defense, ingest, injuries, matchups, primetime, projection, weather
 
 SCORING = {"ppr": defense.PPR, "half": defense.HALF_PPR, "standard": defense.STANDARD}
 SCORING_LABEL = {"ppr": "PPR", "half": "Half-PPR", "standard": "Standard"}
@@ -63,6 +63,9 @@ class Report:
     team_table: pl.DataFrame = field(default_factory=pl.DataFrame)
     positions: dict = field(default_factory=dict)  # "QB"/"RB"/"WR"/"TE" -> long table, both teams
     splits: pl.DataFrame = field(default_factory=pl.DataFrame)  # primetime splits for projected holders
+    # team -> {"rows": Injuries-section rows, "message": data warning or None}.
+    # Empty when no injury data was passed in.
+    injuries: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
     footnotes: list = field(default_factory=list)
 
@@ -146,11 +149,10 @@ def position_tables(matchup):
     return tables
 
 
-def holder_splits(role_stats, splits, teams, through_week):
+def holder_splits(holders_by_team, splits):
     """Primetime split row for each projected role-holder of both teams."""
     holders = []
-    for team in teams:
-        picked = matchups.projected_role_holders(role_stats, team, through_week)
+    for team, picked in holders_by_team.items():
         if picked.height:
             holders.append(picked.select(pl.lit(team).alias("team"), "role", "player_id", "player_name"))
     if not holders:
@@ -188,8 +190,9 @@ def matchup_notes(matchup, scoring_label):
     notes = []
     for label, rows in [("Favorable", favorable), ("Unfavorable", unfavorable)]:
         for row in rows.iter_rows(named=True):
+            q_mark = " (Q)" if row.get("status") == "Q" else ""
             text = (
-                f"{label}: {row['team']} {row['role']} {row['player']} "
+                f"{label}: {row['team']} {row['role']} {row['player']}{q_mark} "
                 f"({_fmt(row['player_avg'])} {scoring_label} pts/game) vs {row['opponent']}, "
                 f"which allows {_fmt(row['def_allowed'])} to {row['role']}s "
                 f"({_pct(row['defense_vs_league'])} vs league avg {_fmt(row['league_avg'])}; "
@@ -205,6 +208,10 @@ def matchup_notes(matchup, scoring_label):
             if in_role is not None and in_role < IN_ROLE_SHARE * row["player_games"]:
                 text += (f" His average covers all {row['player_games']} games in any role; "
                          f"only {in_role} as {row['role']}.")
+            # Only worth saying when it differs from the avg already quoted.
+            proj = row.get("projection")
+            if proj is not None and _fmt(proj) != _fmt(row["player_avg"]):
+                text += f" Projection: {_fmt(proj)} pts."
             if row["small_sample"]:
                 text += " (small sample*)"
             notes.append(text)
@@ -244,7 +251,37 @@ def build_notes(matchup, splits, weather_info, is_primetime, scoring_label):
     return notes
 
 
-def build_footnotes(through_week, season):
+def injury_footnote(injury_data, week):
+    if injury_data is None:
+        return "Injuries are not checked: projected role-holders come from recent games only."
+    downloaded = injury_data.get("downloaded")
+    when = downloaded.strftime("%a %b %-d %Y, %-I:%M %p") if downloaded else "unknown"
+    return (f"Injuries: nflverse injury report (load_injuries) + weekly roster status for "
+            f"week {week} only; downloaded {when} local time (the feed has no timestamp of its "
+            "own). Practice = the latest practice entry that week only. Out/IR/Doubtful are "
+            "removed from projections; Questionable stay, with 'if he sits' backups. "
+            "Game-day inactives (~90 min before kickoff) are NOT included.")
+
+
+def projection_footnote(backtest_results, game, approach=projection.DEFAULT_APPROACH):
+    """'Proj pts' footnote: what the projection is + its backtest typical miss,
+    using only backtest weeks before this game's week."""
+    text = f"Proj pts = projection, not a promise: {projection.APPROACH_TEXT[approach]}"
+    miss = None
+    if backtest_results is not None:
+        miss = backtest.typical_miss(backtest_results, game["week"], approach)
+    if miss is None:
+        return (text + f" No backtest weeks before week {game['week']} saved "
+                "(run `uv run python -m nflmodel.backtest`).")
+    mae, first, last = miss
+    return (text + f" Typical miss ±{mae:.1f} pts (backtest mean absolute error, "
+            f"{game['season']} weeks {first}-{last}, incl. projected players who didn't play). "
+            f"Proj pts* = fewer than {SMALL} games in this role: likely off, e.g. a backup "
+            "moving up is projected from his backup games (an in-role average tested worse "
+            "in the backtest, so it isn't used).")
+
+
+def build_footnotes(through_week, season, injury_line=None):
     return [
         f"Season-to-date: {season} weeks 1-{through_week} only.",
         f"Marked * = small sample: fewer than {SMALL} games "
@@ -256,7 +293,7 @@ def build_footnotes(through_week, season):
         "Player avg covers all his games in any role; 'In role' = games he held this role.",
         "Pass yards are gross (sack yards not subtracted). Points allowed include D/ST TDs "
         "scored against that offense.",
-        "Injuries are not checked yet (Phase 6): projected role-holders come from recent games.",
+        injury_line or injury_footnote(None, None),
         f"Primetime splits use the last {primetime.SEASONS_FOR_SPLITS} REG seasons, cut at "
         f"week {through_week} of {season}.",
     ]
@@ -264,11 +301,31 @@ def build_footnotes(through_week, season):
 
 # ---------- builder ----------
 
-def build_report_data(game, clean, role_stats, team_games, splits, weather_info, scoring="ppr"):
+def add_projections(matchup, game, holders, backups, weather_info, history):
+    """Add `projection` (pts) to every role row, incl. 'if he sits' backups."""
+    targets = [projection.game_targets(game, holders)]
+    for team, team_backups in backups.items():
+        for _, backup_holders in team_backups:
+            targets.append(projection.game_targets(game, {team: backup_holders}))
+    targets = pl.concat(targets).unique(["team", "role", "player_id"])
+    if targets.height == 0:
+        return matchup.with_columns(pl.lit(None, dtype=pl.Float64).alias("projection"))
+    projected = projection.project_holders(targets, history, weather_info)
+    projected = projected.select("team", "role", "player_id", "projection", "in_role_games")
+    return matchup.join(projected, on=["team", "role", "player_id"], how="left",
+                        maintain_order="left")
+
+
+def build_report_data(game, clean, role_stats, team_games, splits, weather_info, scoring="ppr",
+                      injury_data=None, projection_data=None):
     """Pure builder: every input already loaded. `game` = flag_primetime schedules row.
 
     Matchup tables are cut at the game's week - 1 here; `splits` must already be
     cut (build_report passes through_week to primetime.load_splits).
+    `injury_data`: {"injuries": df, "rosters": df, "downloaded": datetime} or
+    None (= no injury check). Only rows for the game's own week are used.
+    `projection_data`: {"history": projection.load_history(), "backtest": saved
+    backtest results or None}, or None (= no projections).
     """
     through_week = game["week"] - 1
     header = build_header(game, weather_info)
@@ -280,15 +337,39 @@ def build_report_data(game, clean, role_stats, team_games, splits, weather_info,
         return report
 
     teams = [game["away_team"], game["home_team"]]
-    matchup = matchups.build_matchup(role_stats, clean, team_games, teams[0], teams[1], through_week)
+    holders = {}
+    backups = {}
+    injury_notes = []
+    for team in teams:
+        if injury_data is None:
+            holders[team] = matchups.projected_role_holders(role_stats, team, through_week)
+            continue
+        view = injuries.team_injury_view(role_stats, injury_data["injuries"],
+                                         injury_data["rosters"], team, game["week"])
+        holders[team] = view["holders"]
+        backups[team] = view["backups"]
+        injury_notes += view["notes"]
+        report.injuries[team] = {"rows": view["rows"], "message": view["message"]}
+
+    matchup = matchups.build_matchup(role_stats, clean, team_games, teams[0], teams[1],
+                                     through_week, holders, backups)
+    if projection_data is not None:
+        matchup = add_projections(matchup, game, holders, backups, weather_info,
+                                  projection_data["history"])
     label = SCORING_LABEL[scoring]
     report.team_table = team_table(matchup, team_games, through_week)
     report.positions = position_tables(matchup)
-    report.splits = holder_splits(role_stats, splits, teams, through_week)
-    report.notes = build_notes(matchup, report.splits, weather_info, game["is_primetime"], label)
+    report.splits = holder_splits(holders, splits)
+    # "if he sits" rows are alternatives, not extra matchups: keep them out of edge notes.
+    main_rows = matchup.filter(pl.col("if_sits").is_null())
+    report.notes = injury_notes + build_notes(main_rows, report.splits, weather_info,
+                                              game["is_primetime"], label)
     # For a game weeks ahead, only weeks already played have data.
     data_week = role_stats.filter(pl.col("week") <= through_week)["week"].max()
-    report.footnotes = build_footnotes(data_week, game["season"])
+    injury_line = injury_footnote(injury_data, game["week"])
+    report.footnotes = build_footnotes(data_week, game["season"], injury_line)
+    if projection_data is not None:
+        report.footnotes.append(projection_footnote(projection_data["backtest"], game))
     return report
 
 
@@ -307,7 +388,17 @@ def build_report(game_id, scoring="ppr", now=None, get=None):
     splits = primetime.load_splits(season=season, through_week=through_week,
                                    scoring=SCORING[scoring])
     weather_info = weather.weather_for_game(game_id, schedules=schedules, now=now, get=get)
-    return build_report_data(game, clean, role_stats, team_games, splits, weather_info, scoring)
+    injury_data = {
+        "injuries": ingest.load_injuries(season),
+        "rosters": ingest.load_rosters_weekly(season),
+        "downloaded": ingest.cached_at("injuries", season),
+    }
+    projection_data = {
+        "history": projection.load_history(season, SCORING[scoring]),
+        "backtest": backtest.load_results(season, scoring),
+    }
+    return build_report_data(game, clean, role_stats, team_games, splits, weather_info, scoring,
+                             injury_data, projection_data)
 
 
 # ---------- display tables (strings; shared by text + Streamlit) ----------
@@ -346,21 +437,39 @@ def format_team_table(table, scoring):
     return pl.DataFrame(rows)
 
 
+def _proj_text(row):
+    """Projection to 1 decimal; "*" when he has < 3 games in this role (or higher),
+    e.g. a backup moving up: his average is mostly from backup games."""
+    text = _fmt(row.get("projection"))
+    in_role = row.get("in_role_games")
+    if row.get("projection") is not None and in_role is not None and in_role < SMALL:
+        text += "*"
+    return text
+
+
 def format_role_table(table, scoring):
     """Role / player / games shown on the first stat row of each player only."""
     rows = []
     last_key = None
     for row in table.iter_rows(named=True):
-        key = (row["team"], row["role"])
+        if_sits = row.get("if_sits")
+        key = (row["team"], row["role"], if_sits)
         first = key != last_key
         last_key = key
+        role = row["role"]
+        if if_sits:
+            role = f"{role} if {if_sits} sits"
+        player = row["player"]
+        if row.get("status") == "Q":
+            player += " (Q)"
         rows.append({
             "Team": row["team"] if first else "",
-            "Role": row["role"] if first else "",
-            "Player": row["player"] if first else "",
+            "Role": role if first else "",
+            "Player": player if first else "",
             "G (in role)": _games(row["player_games"], row["games_in_role"], row["role"]) if first else "",
             "Stat": stat_label(row["stat"], scoring),
             "Avg": _fmt(row["player_avg"]),
+            "Proj pts": _proj_text(row) if row["stat"] == "fantasy_points" else "",
             "Opp allows": _fmt(row["def_allowed"]) + ("*" if row["def_games"] < SMALL else ""),
             "Opp rank": "" if row["def_rank"] is None else str(row["def_rank"]),
             "Lg avg": _fmt(row["league_avg"]),
@@ -368,6 +477,37 @@ def format_role_table(table, scoring):
             "Opp vs lg": _pct(row["defense_vs_league"]),
         })
     return pl.DataFrame(rows)
+
+
+def format_injury_table(rows):
+    """Injuries-section rows (from Report.injuries[team]["rows"]) for display."""
+    shown = []
+    for row in rows:
+        shown.append({
+            "Team": row["team"],
+            "Player": row["player"],
+            "Pos": row["position"] or "",
+            "Status": row["status"],
+            "Injury": row["injury"] or "",
+            "Practice (latest)": row["practice"] or "",
+            "Source": row["reason"],
+            "Projection change": row["effect"],
+        })
+    return pl.DataFrame(shown)
+
+
+def injury_lines(report):
+    """(message lines, injury rows) for the Injuries section (text + Streamlit)."""
+    lines = []
+    all_rows = []
+    for team, info in report.injuries.items():
+        if info["message"]:
+            lines.append(f"- {info['message']}")
+        elif not info["rows"]:
+            lines.append(f"- {team}: no QB/RB/WR/TE listed Out, Doubtful or Questionable, "
+                         "and every projected starter is on the active roster.")
+        all_rows += info["rows"]
+    return lines, all_rows
 
 
 def format_splits_table(splits, scoring):
@@ -411,6 +551,13 @@ def render_text(report):
     if report.message:
         lines += ["", report.message]
         return "\n".join(lines) + "\n"
+
+    if report.injuries:
+        lines += ["", "## Injuries", ""]
+        messages, rows = injury_lines(report)
+        lines += messages
+        if rows:
+            lines += ["", table_text(format_injury_table(rows))]
 
     lines += ["", "## Team offense vs opponent defense (per game)", "",
               table_text(format_team_table(report.team_table, report.scoring))]
