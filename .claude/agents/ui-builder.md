@@ -10,7 +10,7 @@ Rules:
 - The app only READS from data/processed/ or calls report.py functions. No stat math in app/.
 - Use st.cache_data for loading.
 - Team logos and colors from nflreadpy load_teams() (check the column names first).
-- Structure: app/streamlit_app.py (entry), app/pages/ for each page, app/components.py for
+- Structure: app/streamlit_app.py (entry), app/views/ for each page, app/components.py for
   reusable pieces (matchup row, weather chip, primetime badge).
 - Custom CSS goes in one place (app/style.css), loaded once.
 - Run `uv run streamlit run app/streamlit_app.py` and fix any errors before finishing.

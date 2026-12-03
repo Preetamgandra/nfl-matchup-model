@@ -79,7 +79,8 @@ for tab, (group, table) in zip(tabs, data.positions.items()):
                     st.caption(f"{team}: no {role} in data (see Injuries).")
             if team_table.height:
                 team_grid(team_table, data.scoring, game_id, team)
-st.caption("Rank: 1 = fewest allowed (toughest). Edge = what the opponent allows to this role vs "
+st.caption("Opp allows = what this defense gives up per game to the player holding this role. "
+           "Rank: 1 = fewest allowed (toughest). Edge = that vs the "
            f"league avg: ▲ ≥ +{report.EDGE_PCT:.0%}, ▼ ≤ −{report.EDGE_PCT:.0%}, ≈ in between. "
            "⚑ small sample.")
 
@@ -110,7 +111,7 @@ def team_chart(stat):
     rule = alt.Chart(pl.DataFrame({"league": [league]})).mark_rule(
         strokeDash=[4, 4], color=NEUTRAL_GRAY).encode(x="league:Q", tooltip=["league:Q"])
     return (chart + rule).properties(
-        title=f"{TEAM_CHARTS[stat]} · lg avg {report._fmt(league)} (dashed)", height=170
+        title=f"{TEAM_CHARTS[stat]} · lg avg {report._fmt(league)}", height=170
     ).configure_axis(grid=False).configure_view(stroke=None)
 
 
@@ -134,10 +135,10 @@ if data.splits.height:
         player = escape(f"{text['Player']} ({text['Team']} {text['Role']})")
         if small:
             player += ' <span class="flag" title="small sample">⚑</span>'
-        table_rows.append(([player, f"{text['Prime pts']} ({text['Prime G']})",
-                            f"{text['Normal pts']} ({text['Normal G']})", text["Diff"]], ""))
-    st.markdown(table_html(["Player", "Prime pts (G)", "Normal pts (G)", "Diff"], table_rows,
-                           numeric_from=1), unsafe_allow_html=True)
+        table_rows.append(([player, escape(text["Stat"]), f"{text['Prime']} ({text['Prime G']})",
+                            f"{text['Normal']} ({text['Normal G']})", text["Diff"]], ""))
+    st.markdown(table_html(["Player", "Stat", "Primetime (G)", "Normal (G)", "Diff"], table_rows,
+                           numeric_from=2), unsafe_allow_html=True)
 else:
     st.caption("No split data.")
 

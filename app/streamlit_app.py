@@ -3,7 +3,7 @@
     uv run streamlit run app/streamlit_app.py
 
 State lives in the URL: ?season=2026&week=13&scoring=ppr&game=<game_id>&player=<id>&team=<abbr>
-Pages: app/pages/slate.py, game.py, player.py. Everything shown comes from nflmodel.
+Pages: app/views/slate.py, game.py, player.py. Everything shown comes from nflmodel.
 """
 
 from pathlib import Path

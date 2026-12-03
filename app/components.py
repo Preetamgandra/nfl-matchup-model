@@ -12,7 +12,7 @@ import streamlit as st
 
 from nflmodel import defense, ingest, matchups, primetime, report, weather
 
-PAGES = {"slate": "pages/slate.py", "game": "pages/game.py", "player": "pages/player.py"}
+PAGES = {"slate": "views/slate.py", "game": "views/game.py", "player": "views/player.py"}
 NEUTRAL_GRAY = "#9AA0A6"  # defense bars; readable on light and dark backgrounds
 STATUS_COLOR = {"OUT": "red", "DOUBTFUL": "orange", "QUESTIONABLE": "yellow"}
 
@@ -253,7 +253,7 @@ def page_href(page, params):
 
 # ---------- matchup grid ----------
 
-GRID_HEADERS = ["Player", "Role", "G (in role)", "Avg", "Proj", "Opp allows", "Rank", "Edge"]
+GRID_HEADERS = ["Player", "Role", "G (in role)", "Stat", "Avg", "Opp allows", "Rank", "Edge"]
 DETAIL_COLUMNS = {"Stat": "Stat", "Avg": "Avg", "Opp allows": "Opp allows", "Opp rank": "Rank",
                   "Lg avg": "Lg avg", "Plyr vs lg": "Plyr vs lg", "Opp vs lg": "Opp vs lg"}
 
@@ -276,34 +276,42 @@ def player_blocks(table, scoring):
     return blocks
 
 
-def rb_subline(rows):
-    """'Rush 15.2 car · 68.0 yds  |  Rec 4.1 tgt · 3.2 rec · 24.0 yds' from the player averages."""
-    avg = {row["stat"]: report._fmt(row["player_avg"]) for row in rows}
-    return (f"Rush {avg['carries']} car · {avg['rushing_yards']} yds  |  "
-            f"Rec {avg['targets']} tgt · {avg['receptions']} rec · {avg['receiving_yards']} yds")
+def stat_cells(raw, shown):
+    """Stat | Avg | Opp allows | Rank | Edge cells for one stat row."""
+    edge, edge_css = edge_parts(raw["defense_vs_league"])
+    rank = "n/a" if raw["def_rank"] is None else f"#{raw['def_rank']}"
+    return [escape(shown["Stat"]), shown["Avg"], shown["Opp allows"], rank,
+            f'<span class="edge {edge_css}">{edge}</span>']
 
 
 def grid_rows(block, game_id, team):
-    """Table rows for one player block: headline (fantasy pts) row + RB subline."""
-    raw = next(row for row in block["raw"] if row["stat"] == "fantasy_points")
-    shown = next(row for row in block["shown"] if row["Stat"].startswith("fantasy pts"))
-    backup = raw["if_sits"] is not None
-    href = page_href("player", link_params(player=raw["player_id"], team=team, game=game_id))
-    name = f'<a href="{href}" target="_self">{escape(raw["player"])}</a>'
+    """Table rows for one player block: one row per key stat for his position, then
+    fantasy pts (muted, with the projection). Player cells only on the first row."""
+    first = block["raw"][0]
+    backup = first["if_sits"] is not None
+    href = page_href("player", link_params(player=first["player_id"], team=team, game=game_id))
+    name = f'<a href="{href}" target="_self">{escape(first["player"])}</a>'
     if backup:
-        name = f"↳ if {escape(raw['if_sits'])} sits: {name}"
-    if raw["status"] == "Q":
+        name = f"↳ if {escape(first['if_sits'])} sits: {name}"
+    if first["status"] == "Q":
         name += ' <span class="pill questionable">Q</span>'
-    if raw["small_sample"]:
+    if first["small_sample"]:
         name += ' <span title="small sample">⚑</span>'
-    edge, edge_css = edge_parts(raw["defense_vs_league"])
-    rank = "n/a" if raw["def_rank"] is None else f"#{raw['def_rank']}"
-    cells = [name, raw["role"], shown["G (in role)"], shown["Avg"], shown["Proj pts"],
-             shown["Opp allows"], rank, f'<span class="edge {edge_css}">{edge}</span>']
+    by_stat = {raw["stat"]: (raw, shown) for raw, shown in zip(block["raw"], block["shown"])}
+    stats = [s for s in report.KEY_STATS[report.role_group(first["role"])] if s in by_stat]
     row_css = "backup" if backup else ""
-    if not raw["role"].startswith("RB"):
-        return [(cells, row_css)]
-    return [(cells, f"has-sub {row_css}"), ([escape(rb_subline(block["raw"]))], f"sub {row_css}")]
+    rows = []
+    for i, stat in enumerate(stats + ["fantasy_points"]):
+        raw, shown = by_stat[stat]
+        cells = stat_cells(raw, shown)
+        if stat == "fantasy_points":
+            cells[0] = f"{escape(shown['Stat'])} · proj {escape(shown['Proj pts'])}"
+        # Role shows under the name on phones, where the Role/G columns are hidden.
+        phone = f'<span class="phone-only">{escape(first["role"])}</span>'
+        lead = [name + phone, first["role"], block["shown"][0]["G (in role)"]] if i == 0 else ["", "", ""]
+        css = "fpts" if stat == "fantasy_points" else ("first" if i == 0 else "more")
+        rows.append((lead + cells, f"{css} {row_css}"))
+    return rows
 
 
 def detail_expander(block):
@@ -332,6 +340,6 @@ def team_grid(table, scoring, game_id, team):
     rows = []
     for block in ordered:
         rows += grid_rows(block, game_id, team)
-    st.markdown(table_html(GRID_HEADERS, rows, numeric_from=2), unsafe_allow_html=True)
+    st.markdown(table_html(GRID_HEADERS, rows, numeric_from=4, css="matchup"), unsafe_allow_html=True)
     for block in ordered:
         detail_expander(block)

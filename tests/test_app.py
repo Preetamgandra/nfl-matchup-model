@@ -1,4 +1,4 @@
-"""Smoke tests for the Streamlit app (app/streamlit_app.py + app/pages/) with AppTest.
+"""Smoke tests for the Streamlit app (app/streamlit_app.py + app/views/) with AppTest.
 
 requests.get is patched, so the Game page's forecast never hits the network.
 """
@@ -53,7 +53,7 @@ def test_slate_shows_a_card_per_game_for_current_week(app):
 
 def test_game_page_shows_every_section(app):
     app.query_params["game"] = GAME_ID
-    app.run().switch_page("pages/game.py")
+    app.run().switch_page("views/game.py")
     app.run()
     assert not app.exception
     text = all_text(app)
@@ -68,7 +68,10 @@ def test_game_page_shows_every_section(app):
     assert tab_labels == list(report.POSITION_GROUPS)
     for role in ["QB1", "RB1", "RB2", "WR1", "WR2", "WR3", "TE1"]:
         assert f"<td class=\"\">{role}</td>" in text, role
-    assert "Rush " in text and " car · " in text and "Rec " in text and " tgt · " in text  # RB subline
+    # Real stats lead each player's rows; fantasy pts is the last, muted row.
+    for label in ["pass yds (gross)", "rush yds", "carries", "receptions", "rec yds"]:
+        assert f"<td class=\"\">{label}</td>" in text, label
+    assert "fantasy pts (PPR) · proj" in text
     assert "Primetime splits — this game is SNF" in text
     assert "player?season=2026" in text and 'target="_self"' in text  # player links in the grid
     assert "Takeaways" in text
@@ -82,12 +85,13 @@ def test_player_page_shows_split_and_game_log(app):
     data = report.build_report(GAME_ID, get=fake_get)
     rb1 = data.positions["RB"].filter(pl.col("team") == "PIT", pl.col("role") == "RB1").row(0, named=True)
     app.query_params.update({"player": rb1["player_id"], "team": "PIT", "game": GAME_ID})
-    app.run().switch_page("pages/player.py")
+    app.run().switch_page("views/player.py")
     app.run()
     assert not app.exception
     text = all_text(app)
     assert rb1["player"] in text
-    assert "Proj this game:" in text
+    assert "vs " in text and " defense" in text and "Fantasy proj this game:" in text
+    assert "rush yds" in text
     assert "Primetime vs normal" in text and "Primetime · " in text and "Normal · " in text
     assert "Game log" in text
     log = app.dataframe[-1].value
@@ -96,7 +100,7 @@ def test_player_page_shows_split_and_game_log(app):
 
 
 def test_game_page_without_game_says_pick_a_game(app):
-    app.run().switch_page("pages/game.py")
+    app.run().switch_page("views/game.py")
     app.run()
     assert not app.exception
     assert any("Pick a game" in info.value for info in app.info)
@@ -129,7 +133,7 @@ def test_dark_team_colors_get_a_visible_dark_mode_accent():
 
 def test_game_page_flags_missing_role_and_unrecorded_weather(app):
     app.query_params.update({"game": "2026_12_SEA_SF", "week": "12"})
-    app.run().switch_page("pages/game.py")
+    app.run().switch_page("views/game.py")
     app.run()
     assert not app.exception
     text = all_text(app)

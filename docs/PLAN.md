@@ -85,3 +85,9 @@ Notes from Phase 5 review (later):
   (consider Q-style handling); backtests see game-day rosters (Saturday call-ups/IR moves), so
   they look slightly better than a mid-week live report; a role with no replacement (e.g. QB1
   out, backup never started) disappears from its table with no line there, only in Injuries.
+
+Real-stats-first UI (fantasy pts kept, shown last; player page leads with "vs OPP defense").
+UI review notes for later: on phones the primetime-splits and injuries tables still scroll sideways,
+and the player page's "His avg vs lg" column is off-screen (scrollable); the trend chart's avg label can
+sit on the line; the game log uses st.dataframe styling, unlike the HTML tables; a primetime split can
+show a different team's avg than the takeaway (mixed teams), so mention that in the splits footnote.

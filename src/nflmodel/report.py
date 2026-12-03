@@ -26,14 +26,36 @@ SCORING = {"ppr": defense.PPR, "half": defense.HALF_PPR, "standard": defense.STA
 SCORING_LABEL = {"ppr": "PPR", "half": "Half-PPR", "standard": "Standard"}
 
 # Note thresholds.
-EDGE_PCT = 0.15  # defense allows >= +15% / <= -15% fantasy pts vs league avg
-PRIMETIME_DIFF_PCT = 0.20  # primetime vs normal fantasy pts differ by >= 20%
+EDGE_PCT = 0.15  # defense allows >= +15% / <= -15% of the role's main stat vs league avg
+PRIMETIME_DIFF_PCT = 0.20  # primetime vs normal main stat differs by >= 20%
 MAX_EDGE_NOTES = 3  # per direction (favorable / unfavorable)
 MAX_PRIMETIME_NOTES = 3  # biggest |diff| first
-NO_NOTES = "No role matchup is 15% or more off the league average on fantasy pts."
+NO_NOTES = ("No role matchup is 15% or more off the league average on its main stat "
+            "(QB pass yds, RB rush yds, WR/TE rec yds).")
 IN_ROLE_SHARE = 0.5  # fewer than half his games in this role -> say "covers all roles"
 
 POSITION_GROUPS = {"QB": ["QB1"], "RB": ["RB1", "RB2"], "WR": ["WR1", "WR2", "WR3"], "TE": ["TE1"]}
+
+# Real stats lead everywhere; fantasy pts is shown, but after these.
+KEY_STATS = {
+    "QB": ["passing_yards", "passing_tds", "rushing_yards"],
+    "RB": ["rushing_yards", "carries", "receptions", "receiving_yards"],
+    "WR": ["receptions", "receiving_yards", "targets"],
+    "TE": ["receptions", "receiving_yards", "targets"],
+}
+# The one stat notes and primetime splits are about, per position.
+MAIN_STAT = {"QB": "passing_yards", "RB": "rushing_yards", "WR": "receiving_yards",
+             "TE": "receiving_yards"}
+
+
+def role_group(role):
+    """"WR2" -> "WR", "QB1" -> "QB" (a plain position like "TE" stays as is)."""
+    return role.rstrip("0123456789")
+
+
+def main_stat_expr():
+    """Polars expr: the MAIN_STAT of each row's `role` (null for TEAM etc.)."""
+    return pl.col("role").str.replace(r"\d+$", "").replace_strict(MAIN_STAT, default=None)
 
 STAT_LABELS = {
     "fantasy_points": "fantasy pts",
@@ -166,9 +188,18 @@ def holder_splits(holders_by_team, splits):
             holders.append(picked.select(pl.lit(team).alias("team"), "role", "player_id", "player_name"))
     if not holders:
         return pl.DataFrame()
-    keep = ["player_id", "games_prime", "games_normal", "fantasy_points_prime",
-            "fantasy_points_normal", "fantasy_points_diff", "small_sample"]
-    return pl.concat(holders).join(splits.select(keep), on="player_id", how="left")
+    joined = pl.concat(holders).join(splits, on="player_id", how="left")
+    joined = joined.with_columns(main_stat_expr().alias("stat"))
+    # prime / normal / diff of each player's main stat (rec yds for a WR, ...).
+    picked = []
+    for part in ["prime", "normal", "diff"]:
+        value = pl.lit(None, dtype=pl.Float64)
+        for stat in set(MAIN_STAT.values()):
+            value = pl.when(pl.col("stat") == stat).then(pl.col(f"{stat}_{part}")).otherwise(value)
+        picked.append(value.alias(part))
+    return joined.with_columns(picked).select(
+        "team", "role", "player_id", "player_name", "games_prime", "games_normal",
+        "small_sample", "stat", "prime", "normal", "diff")
 
 
 # ---------- notes ----------
@@ -185,11 +216,11 @@ def _pct(value):
     return f"{value * 100:+.0f}%"
 
 
-def matchup_notes(matchup, scoring_label):
-    """Favorable/unfavorable role matchups on fantasy pts (defense_vs_league >= +/-15%)."""
+def matchup_notes(matchup):
+    """Favorable/unfavorable role matchups on each role's main stat (QB pass yds,
+    RB rush yds, WR/TE rec yds): defense_vs_league >= +/-15%."""
     fantasy = matchup.filter(
-        pl.col("stat") == "fantasy_points", pl.col("role") != "TEAM",
-        pl.col("defense_vs_league").is_not_null(),
+        pl.col("stat") == main_stat_expr(), pl.col("defense_vs_league").is_not_null(),
     )
     favorable = fantasy.filter(pl.col("defense_vs_league") >= EDGE_PCT).sort(
         "defense_vs_league", descending=True).head(MAX_EDGE_NOTES)
@@ -200,10 +231,11 @@ def matchup_notes(matchup, scoring_label):
     for label, rows in [("Favorable", favorable), ("Unfavorable", unfavorable)]:
         for row in rows.iter_rows(named=True):
             q_mark = " (Q)" if row.get("status") == "Q" else ""
+            stat = STAT_LABELS[row["stat"]]
             text = (
                 f"{label}: {row['team']} {row['role']} {row['player']}{q_mark} "
-                f"({_fmt(row['player_avg'])} {scoring_label} pts/game) vs {row['opponent']}, "
-                f"which allows {_fmt(row['def_allowed'])} to {row['role']}s "
+                f"({_fmt(row['player_avg'])} {stat}/game) vs {row['opponent']}, "
+                f"which allows {_fmt(row['def_allowed'])} {stat} to {row['role']}s "
                 f"({_pct(row['defense_vs_league'])} vs league avg {_fmt(row['league_avg'])}; "
                 f"rank {row['def_rank']}, 1 = fewest allowed)."
             )
@@ -217,10 +249,6 @@ def matchup_notes(matchup, scoring_label):
             if in_role is not None and in_role < IN_ROLE_SHARE * row["player_games"]:
                 text += (f" His average covers all {row['player_games']} games in any role; "
                          f"only {in_role} as {row['role']}.")
-            # Only worth saying when it differs from the avg already quoted.
-            proj = row.get("projection")
-            if proj is not None and _fmt(proj) != _fmt(row["player_avg"]):
-                text += f" Projection: {_fmt(proj)} pts."
             if row["small_sample"]:
                 text += " (small sample*)"
             notes.append(text)
@@ -233,30 +261,31 @@ def weather_notes(weather_info):
     return ["Weather flags: " + ", ".join(weather_info["flags"]) + "."]
 
 
-def primetime_notes(splits, scoring_label):
-    """Big primetime splits (>= 3 games each side, |diff| >= 20%) for projected holders."""
+def primetime_notes(splits):
+    """Big primetime splits of each holder's main stat (>= 3 games each side,
+    |diff| >= 20%). `splits` = holder_splits output."""
     if splits.height == 0:
         return []
     big = splits.filter(
         pl.col("games_prime") >= SMALL, pl.col("games_normal") >= SMALL,
-        pl.col("fantasy_points_diff").abs() >= PRIMETIME_DIFF_PCT,
-    ).sort(pl.col("fantasy_points_diff").abs(), descending=True).head(MAX_PRIMETIME_NOTES)
+        pl.col("diff").abs() >= PRIMETIME_DIFF_PCT,
+    ).sort(pl.col("diff").abs(), descending=True).head(MAX_PRIMETIME_NOTES)
     notes = []
     for row in big.iter_rows(named=True):
         notes.append(
             f"Primetime split: {row['team']} {row['role']} {row['player_name']} averages "
-            f"{_fmt(row['fantasy_points_prime'])} {scoring_label} pts in primetime "
-            f"({row['games_prime']} games) vs {_fmt(row['fantasy_points_normal'])} otherwise "
-            f"({row['games_normal']} games), {_pct(row['fantasy_points_diff'])}."
+            f"{_fmt(row['prime'])} {STAT_LABELS[row['stat']]} in primetime "
+            f"({row['games_prime']} games) vs {_fmt(row['normal'])} otherwise "
+            f"({row['games_normal']} games), {_pct(row['diff'])}."
         )
     return notes
 
 
-def build_notes(matchup, splits, weather_info, is_primetime, scoring_label):
-    notes = matchup_notes(matchup, scoring_label)
+def build_notes(matchup, splits, weather_info, is_primetime):
+    notes = matchup_notes(matchup)
     notes += weather_notes(weather_info)
     if is_primetime:  # splits only matter for this game if it is primetime
-        notes += primetime_notes(splits, scoring_label)
+        notes += primetime_notes(splits)
     return notes
 
 
@@ -364,14 +393,13 @@ def build_report_data(game, clean, role_stats, team_games, splits, weather_info,
     if projection_data is not None:
         matchup = add_projections(matchup, game, holders, backups, weather_info,
                                   projection_data["history"])
-    label = SCORING_LABEL[scoring]
     report.team_table = team_table(matchup, team_games, through_week)
     report.positions = position_tables(matchup)
     report.splits = holder_splits(holders, splits)
     # "if he sits" rows are alternatives, not extra matchups: keep them out of edge notes.
     main_rows = matchup.filter(pl.col("if_sits").is_null())
     report.notes = injury_notes + build_notes(main_rows, report.splits, weather_info,
-                                              game["is_primetime"], label)
+                                              game["is_primetime"])
     # For a game weeks ahead, only weeks already played have data.
     data_week = role_stats.filter(pl.col("week") <= through_week)["week"].max()
     injury_line = injury_footnote(injury_data, game["week"])
@@ -530,11 +558,12 @@ def format_splits_table(splits, scoring):
             "Team": row["team"],
             "Role": row["role"],
             "Player": row["player_name"],
+            "Stat": STAT_LABELS.get(row["stat"], ""),
             "Prime G": _games(prime_games),
-            "Prime pts": _fmt(row["fantasy_points_prime"]),
+            "Prime": _fmt(row["prime"]),
             "Normal G": _games(normal_games),
-            "Normal pts": _fmt(row["fantasy_points_normal"]),
-            "Diff": _pct(row["fantasy_points_diff"]),
+            "Normal": _fmt(row["normal"]),
+            "Diff": _pct(row["diff"]),
         })
     return pl.DataFrame(rows)
 

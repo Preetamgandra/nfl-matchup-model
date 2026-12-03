@@ -96,7 +96,8 @@ def test_week1_shows_message_not_empty_tables():
 # ---------- notes ----------
 
 def edge_row(role, def_allowed, player_games=6, games_in_role=6, def_games=6):
-    return matchups.matchup_row("KC", "DEN", role, f"p_{role}", player_games, "fantasy_points",
+    stat = report.MAIN_STAT[report.role_group(role)]  # notes are about each role's main stat
+    return matchups.matchup_row("KC", "DEN", role, f"p_{role}", player_games, stat,
                                 player_avg=12, league_avg=10, def_games=def_games,
                                 def_allowed=def_allowed, def_rank=5, games_in_role=games_in_role)
 
@@ -108,41 +109,47 @@ def test_matchup_notes_thresholds():
         edge_row("WR1", 8.5),   # -15% -> unfavorable
         edge_row("WR2", 8.6),   # -14% -> no note
     ])
-    notes = report.matchup_notes(table, "PPR")
+    notes = report.matchup_notes(table)
     assert len(notes) == 2
     assert notes[0].startswith("Favorable: KC RB1 p_RB1")
     assert "+15% vs league avg 10.0" in notes[0]
+    assert "(12.0 rush yds/game) vs DEN, which allows 11.5 rush yds to RB1s" in notes[0]
     assert "1 = fewest allowed" in notes[0]
     assert notes[1].startswith("Unfavorable: KC WR1 p_WR1")
 
 
+def test_matchup_notes_ignore_fantasy_rows():
+    fantasy = dict(edge_row("RB1", 20.0), stat="fantasy_points")
+    assert report.matchup_notes(pl.DataFrame([fantasy])) == []
+
+
 def test_matchup_note_says_avg_covers_all_roles():
     table = pl.DataFrame([edge_row("RB2", 13.0, player_games=10, games_in_role=4)])
-    note = report.matchup_notes(table, "PPR")[0]
+    note = report.matchup_notes(table)[0]
     assert "covers all 10 games in any role; only 4 as RB2" in note
     table = pl.DataFrame([edge_row("RB2", 13.0, player_games=10, games_in_role=5)])
-    assert "covers all" not in report.matchup_notes(table, "PPR")[0]
+    assert "covers all" not in report.matchup_notes(table)[0]
 
 
 def test_favorable_note_mentions_weak_player():
-    weak = matchups.matchup_row("KC", "DEN", "WR3", "p", 10, "fantasy_points",
+    weak = matchups.matchup_row("KC", "DEN", "WR3", "p", 10, "receiving_yards",
                                 player_avg=4.0, league_avg=5.0, def_games=10,
                                 def_allowed=7.0, def_rank=30, games_in_role=8)
-    note = report.matchup_notes(pl.DataFrame([weak]), "PPR")[0]
+    note = report.matchup_notes(pl.DataFrame([weak]))[0]
     assert note.startswith("Favorable") and "His own avg is -20% vs the league avg for WR3s" in note
     strong = dict(weak, player_avg=6.0, def_allowed=3.0, def_rank=2,
                   player_vs_league=0.2, defense_vs_league=-0.4)
-    note = report.matchup_notes(pl.DataFrame([strong]), "PPR")[0]
+    note = report.matchup_notes(pl.DataFrame([strong]))[0]
     assert note.startswith("Unfavorable") and "His own avg is +20%" in note
 
 
 def toy_splits(rows):
-    """rows: (player, games_prime, games_normal, prime_pts, normal_pts)."""
+    """rows: (player, games_prime, games_normal, prime rec yds, normal rec yds), in the
+    holder_splits shape."""
     return pl.DataFrame([
         {"team": "KC", "role": "WR1", "player_id": name, "player_name": name,
-         "games_prime": gp, "games_normal": gn, "fantasy_points_prime": p,
-         "fantasy_points_normal": n, "fantasy_points_diff": p / n - 1,
-         "small_sample": gp < 3 or gn < 3}
+         "games_prime": gp, "games_normal": gn, "small_sample": gp < 3 or gn < 3,
+         "stat": "receiving_yards", "prime": p, "normal": n, "diff": p / n - 1}
         for name, gp, gn, p, n in rows
     ])
 
@@ -154,17 +161,34 @@ def test_primetime_notes_thresholds():
         ("close", 5, 10, 11.9, 10.0),   # +19% -> no
         ("down", 4, 10, 7.0, 10.0),     # -30% -> note
     ])
-    notes = report.primetime_notes(splits, "PPR")
+    notes = report.primetime_notes(splits)
     assert len(notes) == 2
     assert "down" in notes[0]  # biggest |diff| first
     assert "big" in notes[1] and "(3 games)" in notes[1] and "+25%" in notes[1]
+    assert "12.5 rec yds in primetime" in notes[1]
+
+
+def test_holder_splits_picks_each_roles_main_stat():
+    holders = {"KC": pl.DataFrame({"role": ["QB1", "WR1"], "player_id": ["q", "w"],
+                                   "player_name": ["Q", "W"]})}
+    splits = pl.DataFrame([
+        {"player_id": pid, "games_prime": 3, "games_normal": 5, "small_sample": False,
+         **{f"{stat}_{part}": value for stat in defense.STAT_COLUMNS
+            for part, value in [("prime", base), ("normal", base / 2), ("diff", 1.0)]}}
+        for pid, base in [("q", 300.0), ("w", 80.0)]
+    ])
+    # give each stat its own value so we can tell which one was picked
+    splits = splits.with_columns(pl.col("passing_yards_prime") + 1, pl.col("receiving_yards_prime") + 2)
+    out = report.holder_splits(holders, splits)
+    assert out["stat"].to_list() == ["passing_yards", "receiving_yards"]
+    assert out["prime"].to_list() == [301.0, 82.0]
 
 
 def test_primetime_notes_only_for_primetime_games():
     splits = toy_splits([("big", 5, 5, 20.0, 10.0)])
     empty = pl.DataFrame([edge_row("RB1", 10.0)])
-    assert report.build_notes(empty, splits, NO_WEATHER, False, "PPR") == []
-    assert len(report.build_notes(empty, splits, NO_WEATHER, True, "PPR")) == 1
+    assert report.build_notes(empty, splits, NO_WEATHER, False) == []
+    assert len(report.build_notes(empty, splits, NO_WEATHER, True)) == 1
 
 
 def test_weather_notes():
@@ -207,9 +231,9 @@ def test_toy_report_has_every_section():
         "pass_yards": [250.0, 200.0], "points": [24.0, 17.0],
     })
     splits = pl.DataFrame({
-        "player_id": ["a"], "games_prime": [1], "games_normal": [1],
-        "fantasy_points_prime": [10.0], "fantasy_points_normal": [20.0],
-        "fantasy_points_diff": [-0.5], "small_sample": [True],
+        "player_id": ["a"], "games_prime": [1], "games_normal": [1], "small_sample": [True],
+        **{f"{stat}_{part}": [1.0] for stat in defense.STAT_COLUMNS
+           for part in ["prime", "normal", "diff"]},
     })
     data = report.build_report_data(toy_game(week=3), stats, role_stats, team_games,
                                     splits, NO_WEATHER)

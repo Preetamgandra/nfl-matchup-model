@@ -46,28 +46,30 @@ Forecasts appear **only on the Game page**: a forecast on every card would cost 
    source and "Projection change" (who replaced whom). It opens collapsed when a team has no rows. A
    data-warning `message` (e.g. "final report isn't out yet") shows as an amber banner that is **always
    visible**. Players removed as Out/Doubtful/IR/cut appear **only here**, never in the grid.
-3. **Matchup grid**: tabs QB | RB | WR | TE (`report.positions`). There is one row per player, and roles are
-   QB1, RB1, RB2, WR1, WR2, WR3, TE1. The headline columns use the `fantasy_points` stat row:
-   `Role | Player | G (in role) | Avg | Proj | Opp allows | Rank | Edge`.
+3. **Matchup grid**: tabs QB | RB | WR | TE (`report.positions`). Roles are QB1, RB1, RB2, WR1, WR2, WR3,
+   TE1. **Real stats lead, not fantasy pts**: each player gets one row per `report.KEY_STATS` stat
+   (QB pass yds, pass TDs, rush yds · RB rush yds, carries, rec, rec yds · WR/TE rec, rec yds, targets),
+   then a small muted `fantasy pts (PPR) · proj X` row last. Columns:
+   `Player | Role | G (in role) | Stat | Avg | Opp allows | Rank | Edge` (player cells on the first row only).
    - **Edge** = `defense_vs_league`, using the same rule as `report.EDGE_PCT`: **≥ +15% green ▲, ≤ −15% red ▼,
      otherwise gray**, and gray "n/a" when null. Always show the sign and arrow, never color alone.
    - **Rank** shows as `#3`. A caption under the grid reads "1 = fewest allowed (toughest)".
    - **⚑ small-sample icon** appears when `small_sample` is true. Values get a `*` when `def_games < 3` or
      `player_games < 3`, as in `format_role_table`.
-   - **Proj**: `projection` to one decimal. Add `*` when `in_role_games < 3` (`report._proj_text`).
+   - **Proj** (fantasy row only): `projection` to one decimal, `*` when `in_role_games < 3`.
    - **(Q) badge** goes after the name when `status == "Q"`. Directly under that row, an indented muted
      row reads **"↳ if {name} sits: {backup} ({role})"**. It holds the rows where `if_sits` is set and is
      excluded from takeaways.
    - Expanding a row shows all stats for its role (`matchups.ROLE_STATS`) with `Avg | Opp allows | Rank |
-     Lg avg | Plyr vs lg | Opp vs lg`. **RB rows show rushing and receiving in the collapsed row** as a
-     subline: `Rush 15.2 car · 68 yds  |  Rec 4.1 tgt · 3.2 rec · 24 yds`.
+     Lg avg | Plyr vs lg | Opp vs lg`.
 4. **Team vs team** (`report.team_table`): three small grouped-bar charts (rush yds, pass yds, points).
    Each has two groups ("BUF off vs KC def", "KC off vs BUF def"). Each group has an offense-avg bar in that
    team's color and a defense-allowed bar in neutral gray, with a dashed league-avg line. The off/def ranks
    are labels. Use Altair, which ships with Streamlit. Pass yds are labeled "gross".
 5. **Primetime splits (compact)** (`report.splits` via `format_splits_table`). The title follows the
-   CLI: "this game is SNF" or "reference only". Each row reads `Player | Prime pts (G) | Normal pts (G) |
-   Diff`, with ⚑ when either side has < 3 games.
+   CLI: "this game is SNF" or "reference only". Each row reads `Player | Stat | Primetime (G) | Normal (G) |
+   Diff` on the role's main stat (`report.MAIN_STAT`: QB pass yds, RB rush yds, WR/TE rec yds), with ⚑
+   when either side has < 3 games. Takeaway notes use the same main stat.
 6. **Takeaways**: the first 5 of `report.notes` as bullets (injury notes come first by design), with
    "Show all N" if there are more. If the list is empty, show `report.NO_NOTES`.
 7. **Footnotes**: an `st.expander("Footnotes & caveats")` with every `report.footnotes` line. It is never
@@ -81,10 +83,12 @@ Forecasts appear **only on the Game page**: a forecast on every card would cost 
 │ BUF  J.Cook RB  [Q] hamstring  Ltd   → if he sits: R.Davis RB1                     │
 │ KC   X.Worthy WR [OUT] ankle   DNP   → WR2 Worthy OUT → J.Smith projected WR2      │
 ├ [QB] [RB] [WR] [TE] ─────────────────────────────────────────────────────────────┤
-│ Role Player        G(in role) Avg  Proj  Opp allows Rank  Edge                      │
-│ RB1  J.Cook (Q) ⚑  11 (11)    17.8 17.5  22.4        #28  ▲ +24%                    │
-│      Rush 15.2 car · 68 yds | Rec 4.1 tgt · 3.2 rec · 24 yds                       │
-│  ↳ if Cook sits: R.Davis (RB1)  2*  9.1  8.7*  22.4   #28  ▲ +24%   (muted)         │
+│ Player         Role G(in role) Stat         Avg  Opp allows Rank  Edge              │
+│ J.Cook (Q) ⚑   RB1  11 (11)    rush yds    68.0   92.1      #28  ▲ +24%             │
+│                                carries     15.2   20.3      #25  ▲ +18%             │
+│                                rec / rec yds ...                                     │
+│                                fantasy pts (PPR) · proj 17.5   (small, muted)        │
+│  ↳ if Cook sits: R.Davis ...   (same rows, muted)                                    │
 │ RB2  ...                                                                           │
 ├ Team vs team ─────────────────────────────────────────────────────────────────────┤
 │ Rush yds  BUF off ███████ 132 (#4) | KC def ██████ 118 (#21)  ┆ lg 115             │
@@ -97,20 +101,24 @@ Forecasts appear **only on the Game page**: a forecast on every card would cost 
 ```
 
 ## Page 3: Player page
-- **Header**: name, team (logo + color edge), current role, a back link to the game, and
-  "Proj this game: 17.5 (±x typical miss)" when `game` is in the URL (from that game's report row).
+- **Header**: name, team (logo + color edge), current role, a back link to the game.
+- **vs {OPP} defense (main section, first)**, when opened from a game: one sentence on the main stat
+  ("PIT allows 72.5 rec yds per game to WR1s (rank #14) ≈ +0% vs league avg 72.5. He averages 70.9."),
+  then every stat for his role (real stats first, fantasy last): `Per game | His avg | OPP allows to ROLE |
+  Rank | Lg avg | Defense edge | His avg vs lg`. Fantasy proj ± typical miss goes in the caption.
 - **Primetime vs normal**: from `primetime.load_splits(season, through_week, scoring)` filtered to the
-  player. It shows a two-column card (Prime / Normal) with games and the per-game fantasy pts, targets,
-  rec yds, rush yds and pass yds (whichever fit the position), plus Diff %. Show ⚑ "small sample" when
-  either side has < 3 games. Window: last 3 REG seasons, cut at the selected week.
-- **Trend sparkline**: fantasy pts by week this season, with a dashed line at his season avg. It marks
-  primetime games with a dot.
-- **Game log** table, newest first: `Wk | Opp | Role | Slot | Fpts | Car | Rush yds | Tgt | Rec | Rec yds |
-  TDs | Att | Pass yds` (hide all-zero columns).
+  player: the position's `KEY_STATS`, then fantasy pts, plus Diff %. ⚑ "small sample" when either side
+  has < 3 games. Window: last 3 REG seasons, cut at the selected week.
+- **Trend**: one stat by week (picker over KEY_STATS + fantasy pts, default = main stat), dashed season
+  avg, primetime games as large dots.
+- **Game log** table, newest first: `Wk | Opp | Role | Slot | Att | Pass yds | Pass TDs | Car | Rush yds |
+  Tgt | Rec | Rec yds | TDs | Fpts` (hide all-zero columns).
 ```
-┌ ← BUF @ KC   James Cook · BUF · RB1     Proj 17.5 (±6.1) ┐
-├ Primetime ──────────────┬ Normal ────────────────────────┤
-│ 19.4 pts · 4 G          │ 16.9 pts · 27 G       +15%     │
+┌ ← BUF @ KC   James Cook · BUF · RB1                      ┐
+├ vs KC defense ───────────────────────────────────────────┤
+│ KC allows 92.1 rush yds/game to RB1s (#28) ▲ +24% ...    │
+│ rush yds 68.0 | 92.1 | #28 | 74.3 | ▲ +24% | ≈ -8%  ...  │
+├ Primetime vs normal (rush yds, car, rec, rec yds, fpts) ─┤
 ├ Trend (2026) ▁▃▅▂▇▅▆▃▅▇  avg 17.8 ─ ─ ─ ─────────────────┤
 ├ Game log ────────────────────────────────────────────────┤
 │ Wk12 @MIA RB1 SNF 22.3 | 18 car 91 yds | 5 tgt 4 rec 31  │

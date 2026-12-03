@@ -49,8 +49,9 @@ def picks(holders):
 NO_ROSTER = pl.DataFrame()
 SPLITS = pl.DataFrame(schema={
     "player_id": pl.String, "games_prime": pl.Int64, "games_normal": pl.Int64,
-    "fantasy_points_prime": pl.Float64, "fantasy_points_normal": pl.Float64,
-    "fantasy_points_diff": pl.Float64, "small_sample": pl.Boolean})
+    "small_sample": pl.Boolean,
+    **{f"{stat}_{part}": pl.Float64 for stat in defense.STAT_COLUMNS
+       for part in ["prime", "normal", "diff"]}})
 
 
 # ---------- projected_role_holders(exclude_ids) ----------

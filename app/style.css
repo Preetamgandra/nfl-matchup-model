@@ -91,8 +91,11 @@ table.grid th, table.grid td {
 table.grid th { color: var(--muted); font-weight: 600; font-size: 0.8rem; }
 table.grid .num { text-align: right; }
 table.grid a { color: inherit; text-decoration: underline; text-decoration-color: var(--line); }
-table.grid tr.sub td { color: var(--muted); font-size: 0.8rem; padding-top: 0; padding-left: 1.2rem; }
-table.grid tr.has-sub td { border-bottom: none; }
+/* Matchup grid: one player = key-stat rows (no lines between), then a muted fantasy row. */
+table.grid tr.first td, table.grid tr.more td { border-bottom: none; padding-bottom: 0.1rem; }
+table.grid tr.more td, table.grid tr.fpts td { padding-top: 0.1rem; }
+table.grid tr.first td.num { font-weight: 600; }  /* first row = the headline stat */
+table.grid tr.fpts td { color: var(--muted); font-size: 0.8rem; }
 table.grid tr.backup td, table.grid tr.backup a, table.grid tr.backup .edge { color: var(--muted); }
 table.grid tr.backup td:first-child { padding-left: 1.2rem; }
 table.wrap td { white-space: normal; min-width: 6rem; }
@@ -112,3 +115,18 @@ table.wrap td { white-space: normal; min-width: 6rem; }
 .pill.doubtful { color: var(--orange); background: var(--orange-bg); }
 .pill.questionable { color: var(--yellow); background: var(--yellow-bg); }
 .flag { color: var(--orange); }
+
+/* Phones: keep the numbers on screen. Grid drops Role + G (role shows under the name);
+   the player's vs-defense table drops Lg avg. Player names may wrap. */
+.phone-only { display: none; }
+@media (max-width: 640px) {
+  table.matchup th:nth-child(2), table.matchup td:nth-child(2),
+  table.matchup th:nth-child(3), table.matchup td:nth-child(3),
+  table.vsdef th:nth-child(7), table.vsdef td:nth-child(7) { display: none; }
+  table.matchup { font-size: 0.8rem; }
+  table.matchup td:first-child { white-space: normal; min-width: 5.5rem; }
+  table.matchup td:nth-child(4) { white-space: normal; }
+  .phone-only { display: block; color: var(--muted); font-size: 0.75rem; }
+  table.grid th, table.grid td { padding-left: 0.3rem; padding-right: 0.3rem; }
+  table.grid tr.fpts td { white-space: normal; }
+}

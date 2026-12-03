@@ -21,11 +21,11 @@ from nflmodel import defense, primetime
 # so a player who got hurt weeks ago isn't still listed as the starter.
 RECENT_GAMES = 4
 
-# Which stats to show for each role.
-SKILL_STATS = ["fantasy_points", "targets", "receptions", "receiving_yards", "total_tds"]
-RB_STATS = ["fantasy_points", "carries", "rushing_yards", "targets", "receptions",
-            "receiving_yards", "total_tds"]
-QB_STATS = ["fantasy_points", "attempts", "passing_yards", "passing_tds", "rushing_yards"]
+# Which stats to show for each role: real stats first, fantasy pts last.
+SKILL_STATS = ["receptions", "receiving_yards", "targets", "total_tds", "fantasy_points"]
+RB_STATS = ["rushing_yards", "carries", "receptions", "receiving_yards", "targets",
+            "total_tds", "fantasy_points"]
+QB_STATS = ["passing_yards", "passing_tds", "rushing_yards", "attempts", "fantasy_points"]
 ROLE_STATS = {
     "QB1": QB_STATS,
     "RB1": RB_STATS,
