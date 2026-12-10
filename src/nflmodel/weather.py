@@ -138,10 +138,21 @@ def forecast_available(kickoff, now):
     return window_end.date() <= last_day
 
 
+# Forecasts already fetched in this process: key -> (fetched at, json). A report grades
+# every game of the week, so without this each report would re-fetch ~16 forecasts.
+FORECAST_CACHE = {}
+FORECAST_CACHE_MINUTES = 60
+
+
 def fetch_forecast(lat, lon, kickoff, get=requests.get):
-    """Raw Open-Meteo JSON for the game window (all times UTC)."""
+    """Raw Open-Meteo JSON for the game window (all times UTC). Cached for
+    FORECAST_CACHE_MINUTES per (getter, place, window)."""
     start = kickoff_hour(kickoff)
     end = start + timedelta(hours=GAME_HOURS)
+    key = (get, lat, lon, start)
+    cached = FORECAST_CACHE.get(key)
+    if cached and datetime.now(timezone.utc) - cached[0] < timedelta(minutes=FORECAST_CACHE_MINUTES):
+        return cached[1]
     params = {
         "latitude": lat,
         "longitude": lon,
@@ -154,7 +165,9 @@ def fetch_forecast(lat, lon, kickoff, get=requests.get):
     }
     response = get(FORECAST_URL, params=params, timeout=30)
     response.raise_for_status()
-    return response.json()
+    data = response.json()
+    FORECAST_CACHE[key] = (datetime.now(timezone.utc), data)
+    return data
 
 
 def summarize_forecast(forecast_json, kickoff):
@@ -222,6 +235,27 @@ def weather_for_game(game_id, schedules=None, now=None, get=requests.get):
         return historical_weather(game)
     kickoff = roles.kickoff_utc(game_table)["kickoff_utc"][0]
     return forecast_weather(game, kickoff, now, get)
+
+
+def week_weather(schedules, week, now=None, get=requests.get, weather_for=None):
+    """Weather for every REG game of `week`: {game_id: weather dict}, plus the game_ids
+    whose numbers are missing (outdoors with no forecast yet, or the fetch failed).
+    Those get neutral weather in projections. `weather_for` defaults to weather_for_game
+    (looked up at call time so tests can patch it)."""
+    weather_for = weather_for or weather_for_game
+    games = schedules.filter(pl.col("game_type") == "REG", pl.col("week") == week)
+    by_game, missing = {}, []
+    for game_id in games["game_id"]:
+        try:
+            info = weather_for(game_id, schedules=schedules, now=now, get=get)
+        except requests.RequestException:
+            info = {"source": "forecast", "roof": None, "temp_f": None, "wind_mph": None,
+                    "precip_pct": None, "flags": [], "note": "Forecast fetch failed."}
+        by_game[game_id] = info
+        indoors = info["roof"] in ("dome", "closed")
+        if not indoors and (info["temp_f"] is None or info["wind_mph"] is None):
+            missing.append(game_id)
+    return by_game, missing
 
 
 if __name__ == "__main__":

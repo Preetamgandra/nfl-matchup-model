@@ -2,7 +2,7 @@
 
     uv run streamlit run app/streamlit_app.py
 
-State lives in the URL: ?season=2026&week=13&scoring=ppr&game=<game_id>&player=<id>&team=<abbr>
+State lives in the URL: ?season=2026&week=13&game=<game_id>&player=<id>&team=<abbr>
 Pages: app/views/slate.py, game.py, player.py. Everything shown comes from nflmodel.
 """
 
@@ -11,7 +11,6 @@ from pathlib import Path
 import streamlit as st
 
 from components import PAGES, current_season_and_week, load_schedule
-from nflmodel import report
 
 APP_DIR = Path(__file__).parent
 FIRST_SEASON = 2016
@@ -56,14 +55,8 @@ if default_week not in weeks:
 seed_from_url("week", weeks, default_week, int)
 st.sidebar.selectbox("Week", weeks, key="week", on_change=save_param, args=("week",))
 
-seed_from_url("scoring", list(report.SCORING), "ppr")
-st.sidebar.selectbox("Scoring", list(report.SCORING), key="scoring",
-                     format_func=lambda key: report.SCORING_LABEL[key],
-                     on_change=save_param, args=("scoring",))
-
 # Keep the URL complete so it is shareable (page params like game/player stay as they are).
-st.query_params.update(season=str(st.session_state["season"]), week=str(st.session_state["week"]),
-                       scoring=st.session_state["scoring"])
+st.query_params.update(season=str(st.session_state["season"]), week=str(st.session_state["week"]))
 
 slate = st.Page(PAGES["slate"], title="Week slate", icon="📅", default=True)
 game = st.Page(PAGES["game"], title="Game", icon="🏟️")

@@ -156,10 +156,9 @@ def td_board(schedules, clean_stats, role_stats, week, injury_data=None, top=TOP
             "footnote": FOOTNOTE}
 
 
-def week_td_board(season, week, scoring=defense.PPR, top=TOP_SCORERS):
-    """Load the season's cached data once and build the week-`week` TD board.
-    `scoring` only matters for the shared loader; TDs don't depend on it."""
-    schedules, clean, role_stats, _ = defense.load_inputs(season, scoring)
+def week_td_board(season, week, top=TOP_SCORERS):
+    """Load the season's cached data once and build the week-`week` TD board."""
+    schedules, clean, role_stats, _ = defense.load_inputs(season)
     injury_data = {"injuries": ingest.load_injuries(season),
                    "rosters": ingest.load_rosters_weekly(season)}
     return td_board(schedules, clean, role_stats, week, injury_data, top)

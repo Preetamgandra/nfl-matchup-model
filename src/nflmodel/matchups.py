@@ -21,11 +21,10 @@ from nflmodel import defense, primetime
 # so a player who got hurt weeks ago isn't still listed as the starter.
 RECENT_GAMES = 4
 
-# Which stats to show for each role: real stats first, fantasy pts last.
-SKILL_STATS = ["receptions", "receiving_yards", "targets", "total_tds", "fantasy_points"]
-RB_STATS = ["rushing_yards", "carries", "receptions", "receiving_yards", "targets",
-            "total_tds", "fantasy_points"]
-QB_STATS = ["passing_yards", "passing_tds", "rushing_yards", "attempts", "fantasy_points"]
+# Which stats to show (and project) for each role.
+SKILL_STATS = ["receptions", "receiving_yards", "targets", "total_tds"]
+RB_STATS = ["rushing_yards", "carries", "receptions", "receiving_yards", "targets", "total_tds"]
+QB_STATS = ["passing_yards", "passing_tds", "rushing_yards", "attempts"]
 ROLE_STATS = {
     "QB1": QB_STATS,
     "RB1": RB_STATS,
@@ -119,8 +118,7 @@ def player_game_log(clean_stats, role_stats, flagged_games, player_id, through_w
     Same games as player_games: his player_stats rows, plus role games with no
     stats row (zeros). Columns: season, week, game_id, team, opponent, is_home,
     player_name, position, role (null if he held no tracked role), is_primetime,
-    slot, and every defense.STAT_COLUMNS stat (fantasy_points in the scoring
-    `clean_stats` was built with).
+    slot, and every defense.STAT_COLUMNS stat.
     `flagged_games` = primetime.flag_primetime(schedules).
     """
     keys = ["season", "week", "game_id", "team", "opponent", "player_name", "position"]
@@ -145,9 +143,9 @@ def player_game_log(clean_stats, role_stats, flagged_games, player_id, through_w
     return games.select(order + defense.STAT_COLUMNS).sort("season", "week", descending=True)
 
 
-def load_player_game_log(player_id, season=None, scoring=defense.PPR, through_week=None):
+def load_player_game_log(player_id, season=None, through_week=None):
     """player_game_log from the cached data; through_week defaults to the last completed week."""
-    schedules, clean, role_stats, _ = defense.load_inputs(season, scoring)
+    schedules, clean, role_stats, _ = defense.load_inputs(season)
     if through_week is None:
         through_week = defense.last_completed_week(schedules)
     flagged = primetime.flag_primetime(schedules)
@@ -276,9 +274,9 @@ def build_matchup(role_stats, clean_stats, team_games, away_team, home_team, thr
     return pl.DataFrame(rows, infer_schema_length=None)
 
 
-def matchup_for_game(game_id, season=None, scoring=defense.PPR):
+def matchup_for_game(game_id, season=None):
     """Matchup table for one game, using only weeks before that game's week."""
-    schedules, clean, role_stats, team_games = defense.load_inputs(season, scoring)
+    schedules, clean, role_stats, team_games = defense.load_inputs(season)
     game = schedules.filter(pl.col("game_id") == game_id)
     if game.height == 0:
         raise ValueError(f"game_id {game_id} not in the schedule")

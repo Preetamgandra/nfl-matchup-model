@@ -11,14 +11,14 @@ import nflreadpy
 import polars as pl
 import streamlit as st
 
-from nflmodel import defense, ingest, matchups, primetime, report, tds, weather
+from nflmodel import defense, grades, ingest, matchups, primetime, projection, report, tds, weather
 
 PAGES = {"slate": "views/slate.py", "game": "views/game.py", "player": "views/player.py"}
 NEUTRAL_GRAY = "#9AA0A6"  # defense bars; readable on light and dark backgrounds
 STATUS_COLOR = {"OUT": "red", "DOUBTFUL": "orange", "QUESTIONABLE": "yellow"}
 
 
-# ---------- cached loads (keyed on season / week / scoring / game) ----------
+# ---------- cached loads (keyed on season / week / game) ----------
 
 @st.cache_data(ttl=3600)
 def load_schedule(season):
@@ -37,24 +37,39 @@ def load_teams(season):
     return {row["team_abbr"]: row for row in teams.iter_rows(named=True)}
 
 
+@st.cache_resource(show_spinner="Loading model…")
+def load_model(season):
+    """projection.load_model is slow (~10 s): load it once per season."""
+    return projection.load_model(season)
+
+
 @st.cache_data(ttl=3600)  # also caches the Open-Meteo forecast for an hour
-def load_report(game_id, scoring):
-    return report.build_report(game_id, scoring)
+def _build_report(game_id, _model):
+    return report.build_report(game_id, model=_model)  # _model: not hashed, keyed on game_id
+
+
+def load_report(game_id):
+    """Cached report for a game (ValueError for an unknown game_id)."""
+    try:
+        season = int(game_id[:4])
+    except ValueError:
+        raise ValueError(f"game_id {game_id} is not a valid game id") from None
+    return _build_report(game_id, load_model(season))
 
 
 @st.cache_data(ttl=3600)
-def load_player_log(player_id, season, scoring, through_week):
-    return matchups.load_player_game_log(player_id, season, report.SCORING[scoring], through_week)
+def load_player_log(player_id, season, through_week):
+    return matchups.load_player_game_log(player_id, season, through_week)
 
 
 @st.cache_data(ttl=3600)
-def load_splits(season, through_week, scoring):
-    return primetime.load_splits(season, through_week, scoring=report.SCORING[scoring])
+def load_splits(season, through_week):
+    return primetime.load_splits(season, through_week)
 
 
 @st.cache_data(ttl=3600)
 def load_td_board(season, week):
-    """Week TD board (scorers, defenses, footnote). TDs don't depend on scoring."""
+    """Week TD board (scorers, defenses, footnote)."""
     return tds.week_td_board(season, week)
 
 
@@ -71,15 +86,14 @@ def current_season_and_week():
 # ---------- shared state (sidebar controls live in streamlit_app.py) ----------
 
 def context():
-    """(season, week, scoring) from the sidebar controls."""
-    state = st.session_state
-    return state["season"], state["week"], state["scoring"]
+    """(season, week) from the sidebar controls."""
+    return st.session_state["season"], st.session_state["week"]
 
 
 def link_params(**extra):
     """Query params for a page link: current controls + page-specific keys."""
-    season, week, scoring = context()
-    params = {"season": str(season), "week": str(week), "scoring": scoring}
+    season, week = context()
+    params = {"season": str(season), "week": str(week)}
     params.update({key: str(value) for key, value in extra.items()})
     return params
 
@@ -272,19 +286,112 @@ def page_href(page, params):
     return f"./{page}?{escape(query)}"
 
 
+SMALL_FLAG = ' <span class="flag" title="small sample (< 3 games)">⚑</span>'
+Q_PILL = ' <span class="pill questionable">Q</span>'
+
+
+def player_link(name, player_id, team, game_id=None):
+    """Link to the player page (the game, if any, says which projection to show)."""
+    params = {"player": player_id, "team": team} | ({"game": game_id} if game_id else {})
+    href = page_href("player", link_params(**params))
+    return f'<a href="{href}" target="_self">{escape(name)}</a>'
+
+
+def sub(text):
+    """Muted second line inside a table cell (text is HTML)."""
+    return f'<span class="sub">{text}</span>'
+
+
+def proj_cell(raw):
+    """Proj ± cell: projection (with * as report._proj_text), muted ±typical miss, method tag."""
+    if raw.get("projection") is None:
+        return "—"
+    cell = escape(report._proj_text(raw))
+    if raw.get("typical_miss") is not None:
+        cell += sub(escape(report._miss_text(raw)))
+    method = projection.METHOD_LABEL.get(raw.get("method"))
+    if method:
+        cell += f'<span class="sub method">{method}</span>'
+    return cell
+
+
+def edge_html(value):
+    text, css = edge_parts(value)
+    return f'<span class="edge {css}">{text}</span>'
+
+
+# ---------- grades ----------
+
+GRADE_CSS = {"A+": "a", "A": "a", "B": "b", "C": "c", "D": "d", "F": "f"}
+
+
+def grade_badge(grade, pct, tooltip, note=None):
+    """Grade pill (letter always bold, fixed width) + muted percentile; gray n/a when null
+    (`note` = why, e.g. "no formula for this stat")."""
+    if grade is None:
+        reason = escape(note or "No season avg to compare (avg is 0).")
+        return f'<span class="grade na" title="{reason}">n/a</span>'
+    return (f'<span class="grade grade-{GRADE_CSS[grade]}" title="{escape(tooltip)}">{grade}</span>'
+            f' <span class="muted">({pct:.0f})</span>')
+
+
+EXPECTED_TIP = "His projection ranked among all {role}s this week."
+NORMAL_TIP = "Projection vs his own season avg, ranked across all holders this week."
+
+
+def ratio_text(ratio, note=None):
+    """'▲ +19% vs avg' / '+7% vs avg' (arrow only at ±EDGE_PCT); the n/a reason otherwise."""
+    if note:
+        return escape(note)
+    if ratio is None:
+        return "no season avg"
+    text, _ = edge_parts(ratio - 1)
+    return text.removeprefix("≈ ") + " vs avg"
+
+
+def grades_table(game_grades, positions, teams, game_id):
+    """Report.grades (already ranked, best first) as table.grid.grades: # | Player | Proj |
+    Expected | Beats his normal."""
+    questionable = set()
+    for table in positions.values():
+        if table.height:
+            q = table.filter(pl.col("if_sits").is_null(), pl.col("status") == "Q")
+            questionable |= set(q["player_id"].to_list())
+    rows = []
+    for rank, row in enumerate(game_grades.iter_rows(named=True), start=1):
+        name = player_link(row["player_name"], row["player_id"], row["team"], game_id)
+        small = "*" if row.get("small_sample") else ""
+        name += small
+        if row["player_id"] in questionable:
+            name += Q_PILL
+        logo = teams.get(row["team"], {}).get("team_logo_espn")
+        img = f'<img src="{logo}" alt="" width="14" height="14"> ' if logo else ""
+        name += sub(f'{img}{row["team"]} · {row["role"]} · {escape(report.stat_label(row["stat"]))}')
+        proj = report._fmt(row["projection"]) + small + sub(f"avg {report._fmt(row['player_avg'])}")
+        expected = grade_badge(row["expected_grade"], row["expected_pct"],
+                               EXPECTED_TIP.format(role=row["role"]))
+        note = row.get("normal_note")
+        normal = grade_badge(row["normal_grade"], row["normal_pct"], NORMAL_TIP, note)
+        normal += sub(ratio_text(row["normal_ratio"], note))
+        rows.append(([str(rank), name, proj, expected, normal], ""))
+    headers = ["#", "Player", "Proj", "Expected", "Beats his normal"]
+    st.markdown(table_html(headers, rows, numeric_from=2, css="grades"), unsafe_allow_html=True)
+
+
 # ---------- matchup grid ----------
 
-GRID_HEADERS = ["Player", "Role", "G (in role)", "Stat", "Avg", "Opp allows", "Rank", "Edge"]
-DETAIL_COLUMNS = {"Stat": "Stat", "Avg": "Avg", "Opp allows": "Opp allows", "Opp rank": "Rank",
-                  "Lg avg": "Lg avg", "Plyr vs lg": "Plyr vs lg", "Opp vs lg": "Opp vs lg"}
+GRID_HEADERS = ["Player", "Stat", "Avg", "Proj ±", "Opp allows", "Rank", "Edge"]
+DETAIL_COLUMNS = {"Stat": "Stat", "Avg": "Avg", "Proj": "Proj", "±": "±", "Method": "Method",
+                  "Opp allows": "Opp allows", "Opp rank": "Rank", "Lg avg": "Lg avg",
+                  "Plyr vs lg": "Plyr vs lg", "Opp vs lg": "Opp vs lg"}
 
 
-def player_blocks(table, scoring):
+def player_blocks(table):
     """Group one team's position table into per-player blocks (report order kept).
 
     Returns a list of {"raw": [rows], "shown": [format_role_table rows]}.
     """
-    shown = report.format_role_table(table, scoring)
+    shown = report.format_role_table(table)
     blocks = []
     index = {}
     for raw, text in zip(table.iter_rows(named=True), shown.iter_rows(named=True)):
@@ -297,41 +404,40 @@ def player_blocks(table, scoring):
     return blocks
 
 
+def avg_text(raw):
+    """His avg, with * when he has < 3 games."""
+    return report._fmt(raw["player_avg"]) + ("*" if raw["player_games"] < report.SMALL else "")
+
+
 def stat_cells(raw, shown):
-    """Stat | Avg | Opp allows | Rank | Edge cells for one stat row."""
-    edge, edge_css = edge_parts(raw["defense_vs_league"])
+    """Stat | Avg | Proj ± | Opp allows | Rank | Edge cells for one stat row."""
     rank = "n/a" if raw["def_rank"] is None else f"#{raw['def_rank']}"
-    return [escape(shown["Stat"]), shown["Avg"], shown["Opp allows"], rank,
-            f'<span class="edge {edge_css}">{edge}</span>']
+    return [escape(shown["Stat"]), avg_text(raw), proj_cell(raw), shown["Opp allows"], rank,
+            edge_html(raw["defense_vs_league"])]
 
 
 def grid_rows(block, game_id, team):
-    """Table rows for one player block: one row per key stat for his position, then
-    fantasy pts (muted, with the projection). Player cells only on the first row."""
+    """Table rows for one player block: one row per key stat for his position.
+    Player cell (name + muted role line) and G only on the first row."""
     first = block["raw"][0]
     backup = first["if_sits"] is not None
-    href = page_href("player", link_params(player=first["player_id"], team=team, game=game_id))
-    name = f'<a href="{href}" target="_self">{escape(first["player"])}</a>'
+    name = player_link(first["player"], first["player_id"], team, game_id)
     if backup:
-        name = f"↳ if {escape(first['if_sits'])} sits: {name}"
+        name = f"↳ if {escape(first['if_sits'])} sits: {name} ({escape(first['role'])})"
     if first["status"] == "Q":
-        name += ' <span class="pill questionable">Q</span>'
+        name += Q_PILL
     if first["small_sample"]:
-        name += ' <span title="small sample">⚑</span>'
+        name += SMALL_FLAG
+    games = block["shown"][0]["G (in role)"]  # "4 (4 as QB1)"
+    name += sub(escape(f"{first['role']} · {games} G" if not backup else f"{games} G"))
     by_stat = {raw["stat"]: (raw, shown) for raw, shown in zip(block["raw"], block["shown"])}
     stats = [s for s in report.KEY_STATS[report.role_group(first["role"])] if s in by_stat]
     row_css = "backup" if backup else ""
     rows = []
-    for i, stat in enumerate(stats + ["fantasy_points"]):
+    for i, stat in enumerate(stats):
         raw, shown = by_stat[stat]
-        cells = stat_cells(raw, shown)
-        if stat == "fantasy_points":
-            cells[0] = f"{escape(shown['Stat'])} · proj {escape(shown['Proj pts'])}"
-        # Role shows under the name on phones, where the Role/G columns are hidden.
-        phone = f'<span class="phone-only">{escape(first["role"])}</span>'
-        lead = [name + phone, first["role"], block["shown"][0]["G (in role)"]] if i == 0 else ["", "", ""]
-        css = "fpts" if stat == "fantasy_points" else ("first" if i == 0 else "more")
-        rows.append((lead + cells, f"{css} {row_css}"))
+        lead = [name] if i == 0 else [""]
+        rows.append((lead + stat_cells(raw, shown), f"{'first' if i == 0 else 'more'} {row_css}"))
     return rows
 
 
@@ -343,14 +449,14 @@ def detail_expander(block):
     with st.expander(label):
         detail = pl.DataFrame(block["shown"]).select(list(DETAIL_COLUMNS)).rename(DETAIL_COLUMNS)
         right = {col: st.column_config.TextColumn(col, alignment="right")
-                 for col in detail.columns if col != "Stat"}
+                 for col in detail.columns if col not in ("Stat", "Method")}
         st.dataframe(detail, hide_index=True, column_config=right)
 
 
-def team_grid(table, scoring, game_id, team):
+def team_grid(table, game_id, team):
     """One HTML table per team per position tab ('if he sits' rows under their Q player),
     then one expander per player with every stat for his role."""
-    blocks = player_blocks(table, scoring)
+    blocks = player_blocks(table)
     main = [b for b in blocks if b["raw"][0]["if_sits"] is None]
     backups = [b for b in blocks if b["raw"][0]["if_sits"] is not None]
     ordered = []
@@ -361,9 +467,56 @@ def team_grid(table, scoring, game_id, team):
     rows = []
     for block in ordered:
         rows += grid_rows(block, game_id, team)
-    st.markdown(table_html(GRID_HEADERS, rows, numeric_from=4, css="matchup"), unsafe_allow_html=True)
+    st.markdown(table_html(GRID_HEADERS, rows, numeric_from=2, css="matchup"), unsafe_allow_html=True)
     for block in ordered:
         detail_expander(block)
+
+
+# ---------- defense: last 5 games ----------
+
+def last5_section(info, defense_team, group):
+    """One role group of one defense's last games: per role a heading + summary chip on the
+    main stat, then Wk | Player | key stats with avg / league / vs league footer rows."""
+    games, summary = info["games"], info["summary"]
+    total = games["week"].n_unique()
+    stats = report.KEY_STATS[group]
+    main_stat = grades.MAIN_STAT[group]
+    for role in report.POSITION_GROUPS[group]:
+        role_games = games.filter(pl.col("role") == role)
+        role_summary = summary.filter(pl.col("role") == role)
+        if role_summary.height == 0:
+            st.caption(f"Nobody held {role} against {defense_team} in the last {total} games.")
+            continue
+        values = {r["stat"]: r for r in role_summary.iter_rows(named=True)}
+        count = role_summary["games"][0]
+        main = values[main_stat]
+        small = main["small_sample"]
+        chip = (f"{count}-game avg {report._fmt(main['avg'])} {report.stat_label(main_stat)} · "
+                f"lg {report._fmt(main['league_avg'])} · {edge_html(main['vs_league'])}")
+        flag = SMALL_FLAG if small else ""
+        st.markdown(f'<b>{role} vs {defense_team}</b>{flag} <span class="chip">{chip}</span>',
+                    unsafe_allow_html=True)
+        rows = []
+        for row in role_games.iter_rows(named=True):
+            player = player_link(row["player_name"], row["player_id"], row["offense"])
+            player += sub(f"for {row['offense']}")
+            # One game: whole numbers (yds, TDs, counts), not "217.0".
+            rows.append(([str(row["week"]), player] + [str(row[s]) for s in stats], ""))
+        label = f"{count}-game avg" + ("*" if small else "")
+        rows.append(([label, ""] + [report._fmt(values[s]["avg"]) for s in stats], "avg"))
+        rows.append((["League avg", ""] + [report._fmt(values[s]["league_avg"]) for s in stats], "lg"))
+        rows.append((["vs league", ""] + [edge_html(values[s]["vs_league"]) for s in stats], "lg"))
+        # Short headers (HEAT_STATS) so 6 columns fit a phone; full name in the tooltip.
+        headers = ["Wk", "Player"] + [f'<span title="{report.stat_label(s)}">{HEAT_STATS[s]}</span>'
+                                      for s in stats]
+        st.markdown(table_html(headers, rows, numeric_from=2, css="last5"), unsafe_allow_html=True)
+        notes = []
+        if small:
+            notes.append("⚑ small sample")
+        if role_games.height < total:
+            notes.append(f"held in {role_games.height} of last {total} games")
+        if notes:
+            st.caption(" · ".join(notes))
 
 
 # ---------- matchup heat map ----------
@@ -371,20 +524,20 @@ def team_grid(table, scoring, game_id, team):
 # stat -> short column header (full name is in the tooltip), in column order.
 HEAT_STATS = {"passing_yards": "Pass yds", "passing_tds": "Pass TD", "attempts": "Att",
               "rushing_yards": "Rush yds", "carries": "Car", "receptions": "Rec",
-              "receiving_yards": "Rec yds", "targets": "Tgt", "total_tds": "TD",
-              "fantasy_points": "Fpts"}
+              "receiving_yards": "Rec yds", "targets": "Tgt", "total_tds": "TD"}
 HEAT_COLOR_BY = {"defense_vs_league": "Defense allows vs league",
                  "player_vs_league": "Player avg vs league"}
 HEAT_CLAMP = 0.5  # colors max out at ±50% so one outlier doesn't wash out the rest
 
 
-def heatmap_rows(positions, scoring):
+def heatmap_rows(positions):
     """Long table for the heat map: every stat row of each projected holder (both teams,
     no 'if he sits' backups), with a row label and a column label. Formatting only."""
     tables = [table for table in positions.values() if table.height]
     if not tables:
         return pl.DataFrame()
-    rows = pl.concat(tables).filter(pl.col("if_sits").is_null(), pl.col("stat").is_in(list(HEAT_STATS)))
+    rows = pl.concat(tables, how="diagonal_relaxed").filter(
+        pl.col("if_sits").is_null(), pl.col("stat").is_in(list(HEAT_STATS)))
     out = []
     for order, row in enumerate(rows.iter_rows(named=True)):
         label = f"{row['team']} {row['role']} · {row['player']}"
@@ -393,11 +546,11 @@ def heatmap_rows(positions, scoring):
         if row["small_sample"]:
             label += " ⚑"
         out.append({
-            "group": report.role_group(row["role"]), "player": label, "order": order, "stat": HEAT_STATS[row["stat"]],
-            "stat_name": report.stat_label(row["stat"], scoring),
+            "group": report.role_group(row["role"]), "player": label, "order": order,
+            "stat": HEAT_STATS[row["stat"]], "stat_name": report.stat_label(row["stat"]),
             "stat_order": list(HEAT_STATS).index(row["stat"]), "avg": row["player_avg"],
-            "avg_text": report._fmt(row["player_avg"]), "opp_allows": row["def_allowed"],
-            "rank": row["def_rank"], "league_avg": row["league_avg"],
+            "avg_text": report._fmt(row["player_avg"]), "proj": row.get("projection"),
+            "opp_allows": row["def_allowed"], "rank": row["def_rank"], "league_avg": row["league_avg"],
             "defense_vs_league": row["defense_vs_league"], "player_vs_league": row["player_vs_league"],
         })
     return pl.DataFrame(out)
@@ -422,6 +575,7 @@ def matchup_heatmap(rows, color_by, legend=True):
                         legend=alt.Legend(format="+.0%", orient="bottom") if legend else None),
         tooltip=[alt.Tooltip("player:N", title="Player"), alt.Tooltip("stat_name:N", title="Stat"),
                  alt.Tooltip("avg:Q", title="His avg", format=".1f"),
+                 alt.Tooltip("proj:Q", title="Proj", format=".1f"),
                  alt.Tooltip("opp_allows:Q", title="Opp allows", format=".1f"),
                  alt.Tooltip("rank:Q", title="Opp rank (1 = fewest)"),
                  alt.Tooltip("league_avg:Q", title="Lg avg", format=".1f"),
@@ -436,33 +590,25 @@ def matchup_heatmap(rows, color_by, legend=True):
 # ---------- results vs model (final games) ----------
 
 def results_table(results):
-    """One team's Results rows: actual vs pre-game avg per stat; fantasy row adds the
-    projection and its miss. Formatting only (numbers from report.game_results)."""
+    """One team's Results rows (report.format_results_table strings): a full-width player row
+    (name · role), then Stat | Pre-game avg | Proj | Actual | vs proj | vs avg per stat."""
+    shown = report.format_results_table(results)
     rows = []
     last = None
-    for raw in results.iter_rows(named=True):
-        key = raw["player_id"]
-        first = key != last
-        last = key
-        fantasy = raw["stat"] == "fantasy_points"
-        stat = report.STAT_LABELS[raw["stat"]]
-        if fantasy:
-            stat += f" · proj {report._fmt(raw['projection'])}"
+    for raw, text in zip(results.iter_rows(named=True), shown.iter_rows(named=True)):
+        if raw["player_id"] != last:
+            last = raw["player_id"]
+            rows.append(([f'<b>{escape(raw["player"])}</b> <span class="muted">· '
+                          f'{escape(raw["role"])}</span>'], "player"))
         if raw["actual"] is None:
-            actual, versus = "no stats", ""
+            actual, versus = '<span class="muted">no stats</span>', ""
         else:
-            actual = report._fmt(raw["actual"])
-            text, css = edge_parts(raw["diff_pct"])
-            versus = f'<span class="edge {css}">{text}</span>'
-            if raw["diff_pct"] is None:  # TDs (and 0 avgs): plain difference, not a %
-                versus = f"{raw['diff']:+.1f}"
-            if fantasy and raw["proj_miss"] is not None:
-                versus += f" · {raw['proj_miss']:+.1f} vs proj"
-        lead = [escape(raw["player"]), raw["role"]] if first else ["", ""]
-        css = "fpts" if fantasy else ("first" if first else "more")
-        rows.append((lead + [escape(stat), report._fmt(raw["player_avg"]), actual, versus], css))
-    headers = ["Player", "Role", "Stat", "Pre-game avg", "Actual", "vs avg"]
-    st.markdown(table_html(headers, rows, numeric_from=3, css="results"), unsafe_allow_html=True)
+            actual = text["Actual"]
+            versus = text["vs avg"] if raw["diff_pct"] is None else edge_html(raw["diff_pct"])
+        rows.append(([escape(text["Stat"]), text["Pre-game avg"], text["Proj"] or "—",
+                      actual, text["vs proj"], versus], "more"))
+    headers = ["Stat", "Pre-game avg", "Proj", "Actual", "vs proj", "vs avg"]
+    st.markdown(table_html(headers, rows, numeric_from=1, css="results"), unsafe_allow_html=True)
 
 
 # ---------- scheme (coverage) matchups, Phase 7: context only ----------

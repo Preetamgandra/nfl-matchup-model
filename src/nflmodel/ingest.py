@@ -62,7 +62,7 @@ def load_player_stats(season=None, refresh=False):
     """Weekly player stats. Includes game_id, team and opponent_team.
 
     Note: nflverse includes one row per week with a null player_id that holds
-    unattributed team penalties/safeties (no fantasy stats).
+    unattributed team penalties/safeties (no player stats).
     """
     season = _season_or_current(season)
     return load_cached("player_stats", nflreadpy.load_player_stats, season, refresh)

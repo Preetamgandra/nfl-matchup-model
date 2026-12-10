@@ -193,7 +193,7 @@ def test_uses_only_the_games_week_injury_report():
 
 def toy_report(injury_rows):
     stats = toy_stats(
-        [(f"g{w}", w, "KC", "BUF", p, {"fantasy_points": pts, "receptions": 2})
+        [(f"g{w}", w, "KC", "BUF", p, {"receiving_yards": pts, "receptions": 2})
          for w in [1, 2] for p, pts in [("a", 20), ("b", 10), ("c", 5), ("d", 2)]]
     )
     weekly = wr_weeks(["a", "b", "c", "d"], weeks=[1, 2])

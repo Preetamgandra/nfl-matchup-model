@@ -27,36 +27,14 @@ def toy_roles(rows):
     )
 
 
-# ---------- scoring ----------
-
-def test_ppr_half_ppr_and_standard_differ_only_by_receptions():
-    row = {column: 0 for column in defense.PPR}
-    row.update({"receptions": 5, "receiving_yards": 50, "receiving_tds": 1,
-                "rushing_yards": None, "rushing_fumbles_lost": 1})
-    df = pl.DataFrame([row])
-    ppr = defense.add_fantasy_points(df, defense.PPR)["fantasy_points"][0]
-    half = defense.add_fantasy_points(df, defense.HALF_PPR)["fantasy_points"][0]
-    standard = defense.add_fantasy_points(df, defense.STANDARD)["fantasy_points"][0]
-    # 5 rec + 5.0 yds + 6 TD - 2 fumble = 14
-    assert ppr == pytest.approx(14.0)
-    assert half == pytest.approx(11.5)
-    assert standard == pytest.approx(9.0)
-
-
-def test_custom_scoring_dict():
-    df = pl.DataFrame({"passing_yards": [300], "passing_tds": [2]})
-    six_point_pass_td = {"passing_yards": 0.04, "passing_tds": 6}
-    assert defense.add_fantasy_points(df, six_point_pass_td)["fantasy_points"][0] == pytest.approx(24.0)
-
-
 # ---------- allowed by role ----------
 
 def make_league():
     """DEN faced KC's RB1 in weeks 1 and 3. The week-3 RB1 had no stats row (0 everything).
     BUF faced KC in week 2."""
     stats = toy_stats([
-        ("g1", 1, "KC", "DEN", "rb_a", {"fantasy_points": 20, "rushing_yards": 100}),
-        ("g2", 2, "KC", "BUF", "rb_a", {"fantasy_points": 10, "rushing_yards": 50}),
+        ("g1", 1, "KC", "DEN", "rb_a", {"receiving_yards": 20, "rushing_yards": 100}),
+        ("g2", 2, "KC", "BUF", "rb_a", {"receiving_yards": 10, "rushing_yards": 50}),
     ])
     weekly = toy_roles([
         ("g1", 1, "KC", "DEN", "RB1", "rb_a"),
@@ -70,17 +48,17 @@ def test_zero_stat_role_holder_counts_in_denominator():
     allowed = defense.allowed_by_role(make_league(), through_week=3)
     den = allowed.filter(pl.col("defense") == "DEN").row(0, named=True)
     assert den["games"] == 2
-    assert den["fantasy_points"] == pytest.approx(10.0)  # (20 + 0) / 2
+    assert den["receiving_yards"] == pytest.approx(10.0)  # (20 + 0) / 2
     assert den["rushing_yards"] == pytest.approx(50.0)
 
 
 def test_rank_one_allows_fewest():
     allowed = defense.allowed_by_role(make_league(), through_week=3)
-    ranks = dict(zip(allowed["defense"], allowed["fantasy_points_rank"]))
+    ranks = dict(zip(allowed["defense"], allowed["receiving_yards_rank"]))
     # DEN allows 10/game, BUF 10/game -> tie, both rank 1 ("min")
     assert ranks == {"DEN": 1, "BUF": 1}
     allowed = defense.allowed_by_role(make_league(), through_week=2)
-    ranks = dict(zip(allowed["defense"], allowed["fantasy_points_rank"]))
+    ranks = dict(zip(allowed["defense"], allowed["receiving_yards_rank"]))
     assert ranks == {"BUF": 1, "DEN": 2}  # BUF 10 < DEN 20
 
 
@@ -88,7 +66,7 @@ def test_through_week_excludes_later_weeks():
     allowed = defense.allowed_by_role(make_league(), through_week=1)
     assert allowed["defense"].to_list() == ["DEN"]
     assert allowed["games"][0] == 1
-    assert allowed["fantasy_points"][0] == pytest.approx(20.0)
+    assert allowed["receiving_yards"][0] == pytest.approx(20.0)
     assert allowed["small_sample"][0]
 
 
@@ -96,7 +74,7 @@ def test_league_avg_is_per_team_game():
     league = defense.league_avg_by_role(make_league(), through_week=3)
     row = league.row(0, named=True)
     assert row["team_games"] == 3
-    assert row["fantasy_points"] == pytest.approx(10.0)  # (20 + 10 + 0) / 3
+    assert row["receiving_yards"] == pytest.approx(10.0)  # (20 + 10 + 0) / 3
 
 
 def test_qb1_most_attempts_then_dropbacks():
@@ -155,13 +133,6 @@ def real():
     }
 
 
-def test_real_ppr_matches_nflverse(real):
-    stats = ingest.load_player_stats().filter(pl.col("player_id").is_not_null())
-    scored = defense.add_fantasy_points(stats, defense.PPR)
-    diff = (scored["fantasy_points"] - scored["fantasy_points_ppr"].fill_null(0)).abs()
-    assert (diff > 0.011).sum() == 0
-
-
 def test_real_every_defense_has_every_role(real):
     allowed = real["allowed"]
     for role in roles.ROLE_ORDER + ["QB1"]:
@@ -182,8 +153,9 @@ def test_real_games_per_defense_match_schedule(real):
 
 
 def test_real_ranks_span_1_to_32(real):
-    for role, group in real["allowed"].group_by("role"):
-        ranks = group["fantasy_points_rank"]
+    for (role,), group in real["allowed"].group_by("role"):
+        stat = "passing_yards" if role == "QB1" else "receiving_yards"  # QBs have ~0 rec yds
+        ranks = group[f"{stat}_rank"]
         assert ranks.min() == 1
         assert ranks.max() <= 32
         assert ranks.max() >= 30  # only ties can pull the max below 32
@@ -201,3 +173,43 @@ def test_real_team_totals_reconcile(real):
     # And rush yards equal the raw player_stats total.
     raw_total = real["clean"].filter(pl.col("week") <= tw)["rushing_yards"].fill_null(0).sum()
     assert (allowed["rush_yards"] * allowed["games"]).sum() == pytest.approx(raw_total)
+
+
+# ---------- last 5 games played ----------
+
+def last5_league():
+    """DEN's defense faces WR1s in weeks 1, 2, 4, 5, 6, 7 (bye week 3).
+    WR1 rec yds = 10 x week. BUF's WR1 vs NE every week: 50 yds."""
+    rows, roles_rows = [], []
+    for week in [1, 2, 4, 5, 6, 7]:
+        rows.append((f"d{week}", week, "KC", "DEN", f"wr_{week}", {"receiving_yards": 10 * week}))
+        roles_rows.append((f"d{week}", week, "KC", "DEN", "WR1", f"wr_{week}"))
+    for week in range(1, 8):
+        rows.append((f"n{week}", week, "BUF", "NE", "buf_wr", {"receiving_yards": 50}))
+        roles_rows.append((f"n{week}", week, "BUF", "NE", "WR1", "buf_wr"))
+    return defense.role_game_stats(toy_roles(roles_rows), toy_stats(rows))
+
+
+def test_last_games_skip_byes_and_later_weeks():
+    role_stats = last5_league()
+    games = defense.last_games_by_role(role_stats, "DEN", through_week=6)
+    # Last 5 games played through week 6: 6, 5, 4, 2, 1 (week 3 bye, week 7 not yet).
+    assert games["week"].to_list() == [6, 5, 4, 2, 1]
+    assert games["player_name"].to_list() == ["wr_6", "wr_5", "wr_4", "wr_2", "wr_1"]
+    assert set(games["offense"]) == {"KC"}
+
+
+def test_last_games_summary_vs_league():
+    role_stats = last5_league()
+    games = defense.last_games_by_role(role_stats, "DEN", through_week=7)  # weeks 7,6,5,4,2
+    league = defense.league_avg_by_role(role_stats, 7)
+    row = defense.last_games_summary(games, league).filter(
+        pl.col("stat") == "receiving_yards").row(0, named=True)
+    assert row["games"] == 5
+    assert row["avg"] == pytest.approx(48.0)  # (70 + 60 + 50 + 40 + 20) / 5
+    # League WR1 avg = (DEN faced: 10+20+40+50+60+70 = 250, BUF: 7 x 50 = 350) / 13
+    assert row["league_avg"] == pytest.approx(600 / 13)
+    assert row["vs_league"] == pytest.approx(48.0 / (600 / 13) - 1)
+    assert not row["small_sample"]
+    two = defense.last_games_by_role(role_stats, "DEN", through_week=2)
+    assert defense.last_games_summary(two, league)["small_sample"].all()  # 2 games

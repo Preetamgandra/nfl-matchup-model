@@ -231,3 +231,29 @@ def test_flags_match_rounded_display():
     assert len(result["flags"]) == 3
     calm = weather.build_result("forecast", "outdoors", temp_f=32.6, wind_mph=14.4, precip_pct=49.4)
     assert calm["flags"] == []
+
+
+# ---------- whole week + cache ----------
+
+def test_fetch_forecast_is_cached_per_getter_and_window():
+    calls = []
+    get = fake_get(CANNED, calls)
+    kickoff = datetime(2026, 12, 6, 18, 25, tzinfo=UTC)
+    first = weather.fetch_forecast(41.0, -70.0, kickoff, get=get)
+    second = weather.fetch_forecast(41.0, -70.0, kickoff, get=get)
+    assert first == second and len(calls) == 1  # second call served from the cache
+
+
+def test_week_weather_lists_games_without_numbers():
+    schedule = toy_schedule().with_columns(pl.lit("REG").alias("game_type"),
+                                           pl.lit(13).alias("week"))
+    far_future = datetime(2026, 11, 1, 12, tzinfo=UTC)  # "next" is beyond the 16-day window
+    by_game, missing = weather.week_weather(schedule, 13, now=far_future, get=no_network)
+    assert by_game["done"]["temp_f"] == 20  # played: recorded weather
+    assert by_game["next"]["temp_f"] is None
+    assert missing == ["next"]
+
+    def failing(*args, **kwargs):
+        raise weather.requests.ConnectionError("offline")
+    by_game, missing = weather.week_weather(schedule, 13, weather_for=failing)
+    assert missing == ["done", "next"] and by_game["next"]["note"] == "Forecast fetch failed."

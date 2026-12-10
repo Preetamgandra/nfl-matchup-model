@@ -6,16 +6,17 @@ import streamlit as st
 
 from html import escape
 
-from components import (HEAT_CLAMP, HEAT_COLOR_BY, NEUTRAL_GRAY, PAGES, chart_team_color, context,
-                        defense_card, heatmap_rows, link_params, load_report, load_teams, logo_html, loser,
-                        matchup_heatmap, need_param, pill_html, primetime_badge, results_table,
-                        scheme_edge_table, table_html, team_grid, weather_chip)
+from components import (HEAT_CLAMP, HEAT_COLOR_BY, NEUTRAL_GRAY, PAGES, SMALL_FLAG, chart_team_color,
+                        context, defense_card, grades_table, heatmap_rows, last5_section, link_params,
+                        load_report, load_teams, logo_html, loser, matchup_heatmap, need_param,
+                        pill_html, primetime_badge, results_table, scheme_edge_table, sub, table_html,
+                        team_grid, weather_chip)
 from nflmodel import report
 
-season, week, scoring = context()
+season, week = context()
 game_id = need_param("game", "Pick a game on the Week slate.")
 try:
-    data = load_report(game_id, scoring)
+    data = load_report(game_id)
 except ValueError as error:  # unknown game_id in the URL
     st.error(str(error))
     st.page_link(PAGES["slate"], label="← Week slate", query_params=link_params())
@@ -42,7 +43,6 @@ with st.container(horizontal=True, vertical_alignment="center"):
     if header["is_primetime"]:
         primetime_badge(header["slot_code"])
     weather_chip(header)
-    st.badge(report.SCORING_LABEL[data.scoring], color="gray")
 
 final = report.score_text(header)
 if final:
@@ -51,17 +51,6 @@ if final:
 if data.message:
     st.info(data.message)
     st.stop()
-
-# ---------- 1b. results vs model (final games) ----------
-if data.results.height:
-    st.subheader("Results vs model")
-    st.caption(report.results_summary(data.results))
-    for tab, team in zip(st.tabs([away, home]), [away, home]):
-        with tab:
-            results_table(data.results.filter(pl.col("team") == team))
-    st.caption("Pre-game avg and Proj use only games before this week (what the model knew at "
-               f"kickoff). ▲/▼ = actual at least {report.EDGE_PCT:.0%} above/below his avg. "
-               "\"no stats\" = no stat line for this game (didn't play, or played without a touch).")
 
 # ---------- 2. injuries ----------
 st.subheader("Injuries")
@@ -84,13 +73,38 @@ for team, info in data.injuries.items():
                 escape(text["Source"]), escape(text["Projection change"] or "—"),
             ], ""))
         headers = ["Player", "Status", "Injury", "Practice", "Source", "Projection change"]
-        st.markdown(table_html(headers, table_rows, numeric_from=99, css="wrap"),
+        st.markdown(table_html(headers, table_rows, numeric_from=99, css="wrap injuries"),
                     unsafe_allow_html=True)
 st.caption("Game-day inactives are not in the data: nobody here is confirmed active.")
 
-# ---------- 3. matchup heat map ----------
+# ---------- 3. grades ----------
+st.subheader("Grades — best expected output this game")
+if data.grades.height:
+    grades_table(data.grades, data.positions, teams, game_id)
+    st.caption("Bands within the week: A+ top 5% · A next 10% · B 20% · C 30% · D 20% · "
+               "F bottom 15%. Main yds stat only (QB pass, RB rush, WR/TE rec). "
+               f"* = fewer than {report.SMALL} games in this role or overall. n/a = no formula "
+               "for this stat (projection = his season avg). Full method in Footnotes.")
+else:
+    st.caption("No grades for this game yet.")
+
+# ---------- 4. results vs model (final games) ----------
+if data.results.height:
+    st.subheader("Results vs model")
+    summary = report.results_summary(data.results)
+    if summary:
+        st.caption(summary)
+    for tab, team in zip(st.tabs([away, home]), [away, home]):
+        with tab:
+            results_table(data.results.filter(pl.col("team") == team))
+    st.caption("Pre-game avg and Proj use only games before this week (what the model knew at "
+               f"kickoff). vs avg: ▲/▼ = actual at least {report.EDGE_PCT:.0%} above/below his avg "
+               "(TDs: plain difference). \"no stats\" = no stat line for this game (didn't play, or "
+               "played without a touch).")
+
+# ---------- 5. matchup heat map ----------
 st.subheader("Matchup heat map")
-heat_rows = heatmap_rows(data.positions, data.scoring)
+heat_rows = heatmap_rows(data.positions)
 if heat_rows.height:
     color_by = st.segmented_control(
         "Color by", list(HEAT_COLOR_BY), default="defense_vs_league",
@@ -107,7 +121,7 @@ if heat_rows.height:
 else:
     st.caption("No projected players.")
 
-# ---------- 4. matchup grid ----------
+# ---------- 6. matchup grid ----------
 tabs = st.tabs(list(data.positions))
 for tab, (group, table) in zip(tabs, data.positions.items()):
     with tab:
@@ -119,13 +133,36 @@ for tab, (group, table) in zip(tabs, data.positions.items()):
                 if role not in held:
                     st.caption(f"{team}: no {role} in data (see Injuries).")
             if team_table.height:
-                team_grid(team_table, data.scoring, game_id, team)
+                team_grid(team_table, game_id, team)
 st.caption("Opp allows = what this defense gives up per game to the player holding this role. "
-           "Rank: 1 = fewest allowed (toughest). Edge = that vs the "
+           "Rank 1 = fewest allowed (toughest). Edge = that vs the "
            f"league avg: ▲ ≥ +{report.EDGE_PCT:.0%}, ▼ ≤ −{report.EDGE_PCT:.0%}, ≈ in between. "
-           "⚑ small sample.")
+           "Proj ± = projection, typical miss, method. * = small sample (< 3 games; on Proj: "
+           "< 3 games in this role). ⚑ small sample.")
 
-# ---------- 4. team vs team ----------
+# ---------- 7. defense: last 5 games ----------
+if data.defense_last5:
+    st.subheader("What each defense allowed (last 5 games)")
+    defenses = [home, away]  # default: the home defense (what the away offense faces)
+    labels = {team: f"{team} defense — {data.defense_last5[team]['offense']} faces" for team in defenses}
+    picked = st.segmented_control("Defense", defenses, default=home, format_func=labels.get,
+                                  label_visibility="collapsed") or home
+    info = data.defense_last5[picked]
+    if info["games"].height == 0:
+        st.caption(f"{picked} hasn't played yet this season.")
+    else:
+        weeks = sorted(set(info["games"]["week"].to_list()))
+        st.caption(f"{picked} weeks {', '.join(map(str, weeks))}")
+        for tab, group in zip(st.tabs(list(report.POSITION_GROUPS)), report.POSITION_GROUPS):
+            with tab:
+                last5_section(info, picked, group)
+                with st.expander("All stats"):
+                    st.dataframe(report.format_last5_table(info, group), hide_index=True)
+        st.caption("Each row = the player who held that role against this defense that game "
+                   "(weekly roles). League avg = that role's league avg this season to date. "
+                   f"▲/▼ at ±{report.EDGE_PCT:.0%}. * / ⚑ = fewer than {report.SMALL} games.")
+
+# ---------- 8. team vs team ----------
 st.subheader("Team vs team (per game)")
 TEAM_CHARTS = {"rush_yards": "Rush yds", "pass_yards": "Pass yds (gross)", "points": "Points"}
 
@@ -163,7 +200,7 @@ if data.team_table.height:
     st.caption("Colored bar = offense avg (off rank: 1 = most). Gray bar = what that defense allows "
                "(def rank: 1 = fewest allowed). Pass yds are gross (sack yards not subtracted).")
 
-# ---------- 4b. scheme matchups (coverage + box, context only) ----------
+# ---------- 9. scheme matchups (coverage + box, context only) ----------
 if data.scheme:
     st.subheader("Scheme matchups (coverage + box)")
     st.caption("Context only. In the 2026 backtest (weeks 4–12) neither the coverage edge nor the "
@@ -194,27 +231,28 @@ if data.scheme:
         lines = report.scheme_footnotes() + (report.rush_footnotes() if rush_edges is not None else [])
         st.markdown("\n".join(f"- {line}" for line in lines))
 
-# ---------- 5. primetime splits ----------
+# ---------- 10. primetime splits ----------
 if header["is_primetime"]:
     st.subheader(f"Primetime splits — this game is {header['slot_code']}")
 else:
     st.subheader("Primetime splits (reference only: regular-slot game)")
 if data.splits.height:
-    shown = report.format_splits_table(data.splits, data.scoring)
+    shown = report.format_splits_table(data.splits)
     table_rows = []
     for raw, text in zip(data.splits.iter_rows(named=True), shown.iter_rows(named=True)):
         small = (raw["games_prime"] or 0) < report.SMALL or (raw["games_normal"] or 0) < report.SMALL
-        player = escape(f"{text['Player']} ({text['Team']} {text['Role']})")
-        if small:
-            player += ' <span class="flag" title="small sample">⚑</span>'
+        player = escape(text["Player"]) + (SMALL_FLAG if small else "")
+        player += sub(f"{text['Team']} · {text['Role']}")
         table_rows.append(([player, escape(text["Stat"]), f"{text['Prime']} ({text['Prime G']})",
                             f"{text['Normal']} ({text['Normal G']})", text["Diff"]], ""))
-    st.markdown(table_html(["Player", "Stat", "Primetime (G)", "Normal (G)", "Diff"], table_rows,
-                           numeric_from=2), unsafe_allow_html=True)
+    st.markdown(table_html(["Player", "Stat", "Prime (G)", "Normal (G)", "Diff"], table_rows,
+                           numeric_from=2, css="splits"), unsafe_allow_html=True)
+    st.caption("Main stat only. ⚑ = fewer than 3 games on a side. Splits cover all his teams in "
+               "the window (a traded player's normal avg can be mostly another team).")
 else:
     st.caption("No split data.")
 
-# ---------- 6. takeaways ----------
+# ---------- 11. takeaways ----------
 st.subheader("Takeaways")
 SHOWN_NOTES = 5
 if data.notes:
@@ -225,7 +263,7 @@ if data.notes:
 else:
     st.markdown(report.NO_NOTES)
 
-# ---------- 7. footnotes ----------
+# ---------- 12. footnotes ----------
 st.caption("\\* small sample · Rank 1 = fewest allowed · Proj is not a promise")
 with st.expander("Footnotes & caveats"):
     st.markdown("\n".join(f"- {note}" for note in data.footnotes))

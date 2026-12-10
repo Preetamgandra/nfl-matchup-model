@@ -6,7 +6,7 @@ tools: Read, Write, Edit, Bash, Grep, Glob, WebFetch
 You build the analysis layer. Read AGENTS.md first and use its definitions exactly.
 
 Deliverables:
-1. `defense.py` — for each defense: per-game yards, TDs, receptions, targets, and PPR points
+1. `defense.py` — for each defense: per-game yards, TDs, receptions, targets
    allowed to each opposing role (RB1, RB2, WR1, WR2, TE1, QB). Include league rank.
 2. `matchups.py` — for a given game_id, line up each offensive role player's season averages
    against the opposing defense's allowed averages; compute % vs. league average.

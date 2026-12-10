@@ -100,7 +100,7 @@ def splits_for_players(splits, player_ids):
 
 # ---------- wrappers that use the cached data ----------
 
-def load_splits(season=None, through_week=None, seasons=SEASONS_FOR_SPLITS, scoring=defense.PPR):
+def load_splits(season=None, through_week=None, seasons=SEASONS_FOR_SPLITS):
     """Primetime splits over `seasons` REG seasons ending at `season`,
     cut at `through_week` of `season` (default = its last completed week)."""
     schedules = ingest.load_schedules(season)
@@ -112,7 +112,7 @@ def load_splits(season=None, through_week=None, seasons=SEASONS_FOR_SPLITS, scor
     all_stats = []
     all_games = []
     for year in range(season - seasons + 1, season + 1):  # each loader call is cached
-        clean = defense.clean_player_stats(ingest.load_player_stats(year), scoring)
+        clean = defense.clean_player_stats(ingest.load_player_stats(year))
         all_stats.append(clean.select(keep + defense.STAT_COLUMNS))
         games = ingest.load_schedules(year).filter(pl.col("game_type") == "REG")
         all_games.append(flag_primetime(games).select("game_id", "is_primetime"))

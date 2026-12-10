@@ -12,6 +12,12 @@
   --orange: #bc4c00;
   --yellow-bg: rgba(212, 167, 44, 0.18);
   --yellow: #7d5e00;
+  /* Grade badges: light tint + dark text (>= 4.5:1). */
+  --grade-a-bg: #d3f0dc; --grade-a-fg: #0f5223;
+  --grade-b-bg: #cdeeee; --grade-b-fg: #0b4f52;
+  --grade-c-bg: #e6e7ea; --grade-c-fg: #3a3d45;
+  --grade-d-bg: #fde2cc; --grade-d-fg: #8a3a00;
+  --grade-f-bg: #fbd5d7; --grade-f-fg: #8f1620;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -24,6 +30,12 @@
     --orange: #ffa657;
     --yellow-bg: rgba(227, 179, 65, 0.18);
     --yellow: #e3b341;
+    /* Grade badges: dark tint + light text (>= 4.5:1). */
+    --grade-a-bg: #133d22; --grade-a-fg: #a6ecb9;
+    --grade-b-bg: #0f3b3d; --grade-b-fg: #9fe3e6;
+    --grade-c-bg: #33363d; --grade-c-fg: #dcdee3;
+    --grade-d-bg: #4a2a10; --grade-d-fg: #ffc79a;
+    --grade-f-bg: #4d1a1e; --grade-f-fg: #ffb3b8;
   }
 }
 
@@ -70,8 +82,8 @@
   font-size: 1.5rem;
 }
 
-/* HTML tables (matchup grid, injuries, splits, prime/normal card).
-   Never wrap into stacked lines: scroll sideways on narrow screens instead. */
+/* HTML tables (grades, matchup grid, last 5, injuries, splits, game log). Desktop: no
+   wrapping; phones: see the media query at the bottom. */
 .scroll { overflow-x: auto; margin-bottom: 0.5rem; }
 table.grid {
   border-collapse: collapse;
@@ -91,12 +103,16 @@ table.grid th, table.grid td {
 table.grid th { color: var(--muted); font-weight: 600; font-size: 0.8rem; }
 table.grid .num { text-align: right; }
 table.grid a { color: inherit; text-decoration: underline; text-decoration-color: var(--line); }
-/* Matchup grid: one player = key-stat rows (no lines between), then a muted fantasy row. */
+/* Matchup grid: one player = key-stat rows, a line only between players. */
 table.grid tr.first td, table.grid tr.more td { border-bottom: none; padding-bottom: 0.1rem; }
-table.grid tr.more td, table.grid tr.fpts td { padding-top: 0.1rem; }
+table.grid tr.first td { border-top: 1px solid var(--line); }
+table.grid tr.more td { padding-top: 0.1rem; }
 table.grid tr.first td.num { font-weight: 600; }  /* first row = the headline stat */
-table.grid tr.fpts td { color: var(--muted); font-size: 0.8rem; }
-table.grid tr.avg td { font-weight: 600; border-top: 2px solid var(--muted); }  /* coverage avg row */
+table.grid td { vertical-align: top; }
+table.grid tr.avg td { font-weight: 600; border-top: 2px solid var(--muted); }  /* avg rows */
+table.grid tr.lg td { color: var(--muted); }
+table.grid tr.player td { border-top: 1px solid var(--line); padding-top: 0.4rem; }  /* results */  /* last-5 league avg / vs league rows */
+.muted, table.grid .muted { color: var(--muted); }
 table.grid tr.backup td, table.grid tr.backup a, table.grid tr.backup .edge { color: var(--muted); }
 table.grid tr.backup td:first-child { padding-left: 1.2rem; }
 table.wrap td { white-space: normal; min-width: 6rem; }
@@ -129,6 +145,36 @@ table.tdboard .role { font-size: 1.05rem; }
 /* Phase 7 scheme: muted second line in a cell ("WR1 · 212 tgts 23-25", "FILLED · 2 g"). */
 table.grid .sub { display: block; color: var(--muted); font-size: 0.75rem; }
 table.grid .sub.plain { color: inherit; }
+table.grid .sub.method { font-size: 0.7rem; font-style: italic; }
+table.grid .sub img { vertical-align: -2px; }
+
+/* Grade badge: letter always bold, fixed width so letters line up; color is extra. */
+.grade {
+  display: inline-block;
+  min-width: 2.1rem;
+  padding: 0 0.3rem;
+  border-radius: 0.4rem;
+  font-weight: 700;
+  text-align: center;
+  cursor: help;
+}
+.grade-a { background: var(--grade-a-bg); color: var(--grade-a-fg); }
+.grade-b { background: var(--grade-b-bg); color: var(--grade-b-fg); }
+.grade-c { background: var(--grade-c-bg); color: var(--grade-c-fg); }
+.grade-d { background: var(--grade-d-bg); color: var(--grade-d-fg); }
+.grade-f { background: var(--grade-f-bg); color: var(--grade-f-fg); }
+.grade.na { background: var(--grade-c-bg); color: var(--grade-c-fg); font-weight: 600; }
+
+/* Last-5 summary chip next to a role heading. */
+.chip {
+  display: inline-block;
+  margin-left: 0.5rem;
+  padding: 0 0.5rem;
+  border-radius: 0.5rem;
+  background: var(--line);
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
 /* Coverage mix: block rows (label · neutral gray bar · %), so they wrap instead of scrolling. */
 .mix { margin: 0.25rem 0 0.75rem; font-size: 0.85rem; font-variant-numeric: tabular-nums; }
 .mix-row { display: flex; align-items: center; gap: 0.5rem; }
@@ -137,29 +183,37 @@ table.grid .sub.plain { color: inherit; }
 .mix-fill { display: block; height: 100%; background: #9AA0A6; border-radius: 2px; }
 .mix-pct { flex: 0 0 2.5rem; text-align: right; }
 
-/* Phones: keep the numbers on screen. Grid drops Role + G (role shows under the name);
-   the player's vs-defense table drops Lg avg. Player names may wrap. */
-.phone-only { display: none; }
+/* Phones: no hidden columns anywhere. Smaller text and the first column wraps;
+   detail stats live in expanders. Injuries stack as one card per row. */
 @media (max-width: 640px) {
-  table.results th:nth-child(2), table.results td:nth-child(2),
-  table.matchup th:nth-child(2), table.matchup td:nth-child(2),
-  table.matchup th:nth-child(3), table.matchup td:nth-child(3),
-  table.vsdef th:nth-child(7), table.vsdef td:nth-child(7) { display: none; }
-  table.matchup, table.results { font-size: 0.8rem; }
-  table.results th, table.results td:first-child, table.results td:nth-child(3),
-  table.results td:last-child { white-space: normal; }
-  table.matchup td:first-child { white-space: normal; min-width: 5.5rem; }
-  table.matchup td:nth-child(4) { white-space: normal; }
-  .phone-only { display: block; color: var(--muted); font-size: 0.75rem; }
-  table.grid th, table.grid td { padding-left: 0.3rem; padding-right: 0.3rem; }
-  table.grid tr.fpts td { white-space: normal; }
-  /* Phase 7 tables: no hidden columns, smaller text, first column wraps. */
-  table.scheme, table.coverage { font-size: 0.8rem; }
-  table.scheme th, table.coverage th, table.scheme td:first-child,
-  table.coverage td:first-child { white-space: normal; }
-  /* TD board: no hidden columns either; smaller text and every cell may wrap. */
+  table.grid th, table.grid td { padding-left: 0.2rem; padding-right: 0.2rem; }
+  table.matchup, table.grades, table.last5, table.scheme, table.coverage, table.results,
+  table.splits, table.vsdef, table.gamelog { font-size: 0.8rem; }
+  /* Headers and label columns wrap so the verdict columns stay on screen. */
+  table.grid th { white-space: normal; }
+  table.last5 td:first-child, table.last5 tr.lg td,
+  table.matchup td:nth-child(2), table.grades td:nth-child(5), table.results td:first-child,
+  table.vsdef td:first-child { white-space: normal; }
+  table.matchup td:first-child, table.grades td:nth-child(2), table.last5 td:nth-child(2),
+  table.scheme td:first-child, table.coverage td:first-child, table.results td:first-child,
+  table.splits td:first-child, table.vsdef td:first-child {
+    white-space: normal; min-width: 4rem;
+  }
+  /* TD board: every cell may wrap. */
   table.tdboard { font-size: 0.8rem; }
   table.tdboard td { white-space: normal; }
+  /* Injuries: name + pill / injury · practice · source / projection change. */
+  table.injuries thead { display: none; }
+  table.injuries, table.injuries tbody, table.injuries tr { display: block; }
+  table.injuries tr { padding: 0.4rem 0; border-bottom: 1px solid var(--line); }
+  table.injuries td { display: inline; border: none; padding: 0; white-space: normal; min-width: 0; }
+  table.injuries td:nth-child(1) { font-weight: 600; margin-right: 0.4rem; }
+  table.injuries td:nth-child(3)::before { content: "\A"; white-space: pre; }
+  table.injuries td:nth-child(4)::before, table.injuries td:nth-child(5)::before {
+    content: " · "; color: var(--muted);
+  }
+  table.injuries td:nth-child(4), table.injuries td:nth-child(5) { color: var(--muted); }
+  table.injuries td:nth-child(6)::before { content: "\A→ "; white-space: pre; }
 }
 
 /* Final games: winner normal + bold score, loser dimmed. */

@@ -1,20 +1,18 @@
 """Page 1: week slate. One card per game, sorted by kickoff. No forecasts here (see Game page)."""
 
-from html import escape
-
 import polars as pl
 import streamlit as st
 
-from components import (PAGES, context, label_pill, link_params, load_schedule, load_td_board,
-                        load_teams, logo_html, matchup_html, page_href, primetime_badge, roof_chip,
-                        table_html)
+from components import (PAGES, Q_PILL, SMALL_FLAG, context, label_pill, link_params, load_schedule,
+                        load_td_board, load_teams, logo_html, matchup_html, player_link,
+                        primetime_badge, roof_chip, table_html)
 from nflmodel import report
 
-season, week, scoring = context()
+season, week = context()
 teams = load_teams(season)
 games = load_schedule(season).filter(pl.col("week") == week).sort("gameday", "gametime", "game_id")
 
-st.subheader(f"Week {week} · {season} · {report.SCORING_LABEL[scoring]}")
+st.subheader(f"Week {week} · {season}")
 if games.height == 0:
     st.info("No games this week.")
     st.stop()
@@ -73,15 +71,6 @@ for start in range(0, len(rows), 2):  # two columns on desktop; Streamlit stacks
 
 # ---------- TD board (numbers from nflmodel.tds; formatting only) ----------
 
-SMALL_FLAG = ' <span title="small sample (< 3 games)">⚑</span>'
-Q_PILL = ' <span class="pill questionable">Q</span>'
-
-
-def player_link(name, player_id, team, game_id):
-    href = page_href("player", link_params(player=player_id, team=team, game=game_id))
-    return f'<a href="{href}" target="_self">{escape(name)}</a>'
-
-
 def scorer_rows(scorers):
     rows = []
     for row in scorers.iter_rows(named=True):
@@ -136,7 +125,7 @@ st.caption(f"Stats through week {week - 1} (week-{week} injury report). "
            "⚑ = fewer than 3 games.")
 left, right = st.columns(2)  # stacked on phones
 with left:
-    st.markdown("**Top 10 TD scorers**")
+    st.markdown("**Top TD scorers**")
     st.markdown(table_html(["Player", "TD rate", "TD games / G", "Total TDs"],
                            scorer_rows(board["scorers"]), numeric_from=1, css="tdboard"),
                 unsafe_allow_html=True)

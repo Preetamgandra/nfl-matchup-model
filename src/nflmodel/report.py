@@ -1,11 +1,11 @@
 """One matchup report per game: data first (`Report`), then text (`render_text`).
 
     uv run python -m nflmodel.report --game "BUF@KC"            # current week
-    uv run python -m nflmodel.report --game "BUF@KC" --week 13 --scoring half
+    uv run python -m nflmodel.report --game "BUF@KC" --week 13
     uv run python -m nflmodel.report --game-id 2026_08_BUF_KC
 
 Leakage rule: a week-W report only uses weeks 1..W-1 of the game's season
-(matchups, defense ranks, primetime splits). Weather for a past game is that
+(matchups, defense ranks, primetime splits, projections, grades, defense last 5). Weather for a past game is that
 game's recorded weather, which is the game's own condition, not a stat.
 
 The Streamlit app renders the same `Report` (see app/streamlit_app.py).
@@ -20,11 +20,8 @@ import nflreadpy
 import polars as pl
 import requests
 
-from nflmodel import (backtest, defense, ingest, injuries, matchups, primetime, projection, scheme,
-                      weather)
-
-SCORING = {"ppr": defense.PPR, "half": defense.HALF_PPR, "standard": defense.STANDARD}
-SCORING_LABEL = {"ppr": "PPR", "half": "Half-PPR", "standard": "Standard"}
+from nflmodel import (backtest, defense, grades, ingest, injuries, matchups, primetime, projection,
+                      scheme, weather)
 
 # Note thresholds.
 EDGE_PCT = 0.15  # defense allows >= +15% / <= -15% of the role's main stat vs league avg
@@ -37,16 +34,16 @@ IN_ROLE_SHARE = 0.5  # fewer than half his games in this role -> say "covers all
 
 POSITION_GROUPS = {"QB": ["QB1"], "RB": ["RB1", "RB2"], "WR": ["WR1", "WR2", "WR3"], "TE": ["TE1"]}
 
-# Real stats lead everywhere; fantasy pts is shown, but after these.
+# The stats the app leads with, per position.
 KEY_STATS = {
     "QB": ["passing_yards", "passing_tds", "rushing_yards"],
     "RB": ["rushing_yards", "carries", "receptions", "receiving_yards"],
     "WR": ["receptions", "receiving_yards", "targets"],
     "TE": ["receptions", "receiving_yards", "targets"],
 }
-# The one stat notes and primetime splits are about, per position.
-MAIN_STAT = {"QB": "passing_yards", "RB": "rushing_yards", "WR": "receiving_yards",
-             "TE": "receiving_yards"}
+# The one stat notes, primetime splits and grades are about, per position.
+MAIN_STAT = grades.MAIN_STAT
+main_stat_expr = grades.main_stat_expr  # "WR2" row -> receiving_yards
 
 
 def role_group(role):
@@ -54,12 +51,8 @@ def role_group(role):
     return role.rstrip("0123456789")
 
 
-def main_stat_expr():
-    """Polars expr: the MAIN_STAT of each row's `role` (null for TEAM etc.)."""
-    return pl.col("role").str.replace(r"\d+$", "").replace_strict(MAIN_STAT, default=None)
 
 STAT_LABELS = {
-    "fantasy_points": "fantasy pts",
     "attempts": "pass att",
     "passing_yards": "pass yds (gross)",
     "passing_tds": "pass TDs",
@@ -80,23 +73,29 @@ SMALL = defense.SMALL_SAMPLE_GAMES
 @dataclass
 class Report:
     header: dict  # title, kickoff, slot, is_primetime, weather note/flags + numbers
-    scoring: str  # "ppr" / "half" / "standard"
     through_week: int  # stats use weeks 1..through_week of the game's season
     message: str | None = None  # e.g. week-1 "no prior games" (tables are then empty)
     team_table: pl.DataFrame = field(default_factory=pl.DataFrame)
-    positions: dict = field(default_factory=dict)  # "QB"/"RB"/"WR"/"TE" -> long table, both teams
+    # "QB"/"RB"/"WR"/"TE" -> long table, both teams, one row per (holder, stat). With
+    # projections: projection, method ("formula"/"season_avg"), in_role_games, typical_miss.
+    positions: dict = field(default_factory=dict)
     splits: pl.DataFrame = field(default_factory=pl.DataFrame)  # primetime splits for projected holders
     # team -> {"rows": Injuries-section rows, "message": data warning or None}.
     # Empty when no injury data was passed in.
     injuries: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
     footnotes: list = field(default_factory=list)
-    # Backtest mean absolute error of Proj pts before this week (None = no backtest).
-    typical_miss: float | None = None
     # Final games only: each projected holder's actual stats vs his pre-game avg/projection.
     results: pl.DataFrame = field(default_factory=pl.DataFrame)
     # Scheme (coverage) section: scheme.game_scheme output, or {} when not built.
     scheme: dict = field(default_factory=dict)
+    # Both teams' holders, graded A+..F on their main yds stat among all holders that
+    # week (grades.grade_week), best expected output first. Empty without projections.
+    grades: pl.DataFrame = field(default_factory=pl.DataFrame)
+    # defense team -> {"offense": the team it faces in this game,
+    #                  "games": defense.last_games_by_role rows (last 5 games played),
+    #                  "summary": defense.last_games_summary rows (avg vs league per role/stat)}
+    defense_last5: dict = field(default_factory=dict)
 
 
 # ---------- game lookup ----------
@@ -242,12 +241,12 @@ def _pct(value):
 def matchup_notes(matchup):
     """Favorable/unfavorable role matchups on each role's main stat (QB pass yds,
     RB rush yds, WR/TE rec yds): defense_vs_league >= +/-15%."""
-    fantasy = matchup.filter(
+    main = matchup.filter(
         pl.col("stat") == main_stat_expr(), pl.col("defense_vs_league").is_not_null(),
     )
-    favorable = fantasy.filter(pl.col("defense_vs_league") >= EDGE_PCT).sort(
+    favorable = main.filter(pl.col("defense_vs_league") >= EDGE_PCT).sort(
         "defense_vs_league", descending=True).head(MAX_EDGE_NOTES)
-    unfavorable = fantasy.filter(pl.col("defense_vs_league") <= -EDGE_PCT).sort(
+    unfavorable = main.filter(pl.col("defense_vs_league") <= -EDGE_PCT).sort(
         "defense_vs_league").head(MAX_EDGE_NOTES)
 
     notes = []
@@ -324,21 +323,24 @@ def injury_footnote(injury_data, week):
             "Game-day inactives (~90 min before kickoff) are NOT included.")
 
 
-def projection_footnote(backtest_results, game, approach=projection.DEFAULT_APPROACH):
-    """'Proj pts' footnote: what the projection is + its backtest typical miss,
-    using only backtest weeks before this game's week."""
-    text = f"Proj pts = projection, not a promise: {projection.APPROACH_TEXT[approach]}"
-    miss = None
-    if backtest_results is not None:
-        miss = backtest.typical_miss(backtest_results, game["week"], approach)
-    if miss is None:
-        return (text + f" No backtest weeks before week {game['week']} saved "
+def projection_footnote(miss_weeks=None):
+    """'Proj' footnote: what the projection is + where the typical miss comes from.
+    `miss_weeks` = (season, first week, last week) of the backtest rows used, or None."""
+    formula_stats = sorted({STAT_LABELS[stat] for _, stat in projection.formula_pairs()})
+    text = ("Proj = projection per stat, not a promise. Most stats use a formula (least squares, "
+            "one per role and stat: his season, recent and in-role avg, games, defense allowed "
+            "vs league avg, Vegas total + spread, wind, temp, home, primetime), trained on "
+            "earlier seasons + earlier weeks only. In the 2025-26 backtest it clearly beat "
+            "his season avg for QB stats; for most other stats it was only about equal "
+            "(within a few %). Stats where it did worse use his season avg. "
+            f"Formula stats: {', '.join(formula_stats)} (not all roles; Method column). "
+            f"Proj* = fewer than {SMALL} games in this role.")
+    if miss_weeks is None:
+        return (text + " No backtest saved before this week, so no typical miss "
                 "(run `uv run python -m nflmodel.backtest`).")
-    mae, first, last = miss
-    return (text + f" Typical miss ±{mae:.1f} pts (backtest mean absolute error, "
-            f"{game['season']} weeks {first}-{last}, incl. projected players who didn't play). "
-            f"Proj pts* = fewer than {SMALL} games in this role: partly based on his other "
-            "games, so less reliable.")
+    season, first, last = miss_weeks
+    return (text + f" ± = typical miss (backtest mean absolute error, {season} weeks "
+            f"{first}-{last}, incl. projected players who didn't play).")
 
 
 def build_footnotes(through_week, season, injury_line=None):
@@ -347,7 +349,7 @@ def build_footnotes(through_week, season, injury_line=None):
         f"Marked * = small sample: fewer than {SMALL} games "
         "(player, defense, or either primetime side).",
         "Rank = defense's place among all defenses by amount allowed; 1 = fewest allowed. "
-        "For fantasy pts/yards/TDs that is the toughest; for volume stats "
+        "For yards/TDs that is the toughest; for volume stats "
         "(pass att, carries, targets) it just means fewest allowed (often game script).",
         "Offense rank: 1 = most per game.",
         "Player avg covers all his games in any role; 'In role' = games he held this role.",
@@ -363,7 +365,7 @@ def build_footnotes(through_week, season, injury_line=None):
 
 def game_results(main_rows, clean, game_id):
     """Actual stats in `game_id` for every projected holder (no 'if he sits' rows), next to
-    his pre-game avg and (fantasy pts only) the projection.
+    his pre-game avg and projection.
 
     `actual` is null when he has no stats row for the game (didn't play / no stats).
     `diff` = actual - pre-game avg; `diff_pct` = diff / avg (null for TDs and 0 avgs);
@@ -378,51 +380,126 @@ def game_results(main_rows, clean, game_id):
         rows = rows.with_columns(pl.lit(None, dtype=pl.Float64).alias("projection"))
     out = rows.select("team", "role", "player", "player_id", "stat", "player_avg", "projection")
     out = out.join(actual, on=["player_id", "stat"], how="left", maintain_order="left")
-    is_fantasy = pl.col("stat") == "fantasy_points"
     return out.with_columns(
-        pl.when(is_fantasy).then(pl.col("projection")).otherwise(None).alias("projection"),
         (pl.col("actual") - pl.col("player_avg")).alias("diff"),
         # TDs: % is noise (0 TDs vs 0.5 avg = -100%), so only the plain diff.
         pl.when((pl.col("player_avg") > 0) & ~pl.col("stat").is_in(["passing_tds", "total_tds"]))
         .then((pl.col("actual") - pl.col("player_avg")) / pl.col("player_avg"))
         .otherwise(None).alias("diff_pct"),
-        pl.when(is_fantasy).then(pl.col("actual") - pl.col("projection"))
-        .otherwise(None).alias("proj_miss"),
+        (pl.col("actual") - pl.col("projection")).alias("proj_miss"),
     )
 
 
 def results_summary(results):
-    """'Projections missed by 4.8 fantasy pts on average (13 players, 1 with no stats).'"""
-    fantasy = results.filter(pl.col("stat") == "fantasy_points")
-    if fantasy.height == 0:
+    """'Main-stat projections missed by: pass yds 41.0 (2), rec yds 18.2 (8) on average
+    (1 with no stats ...).' None when there are no projections."""
+    main = results.filter(pl.col("stat") == main_stat_expr(), pl.col("projection").is_not_null())
+    if main.height == 0:
         return None
-    scored = fantasy.filter(pl.col("proj_miss").is_not_null())
-    no_stats = fantasy.filter(pl.col("actual").is_null()).height
-    text = (f"Projected fantasy pts missed by {scored['proj_miss'].abs().mean():.1f} on average "
-            f"({scored.height} players") if scored.height else "No projected player has stats yet ("
+    scored = main.filter(pl.col("proj_miss").is_not_null())
+    if scored.height == 0:
+        return "No projected player has stats yet."
+    parts = []
+    for stat in ["passing_yards", "rushing_yards", "receiving_yards"]:
+        misses = scored.filter(pl.col("stat") == stat)["proj_miss"].abs()
+        if misses.len():
+            parts.append(f"{STAT_LABELS[stat]} {misses.mean():.1f} ({misses.len()} players)")
+    text = "Main-stat projections missed by, on average: " + ", ".join(parts)
+    no_stats = main.filter(pl.col("actual").is_null()).height
     if no_stats:
-        text += f", {no_stats} with no stats for this game: didn't play or no touches"
-    return text + ")."
+        text += f"; {no_stats} with no stats for this game: didn't play or no touches"
+    return text + "."
 
 
 # ---------- builder ----------
 
-def add_projections(matchup, game, holders, backups, weather_info, history):
-    """Add `projection` (pts) to every role row, incl. 'if he sits' backups."""
-    targets = [projection.game_targets(game, holders)]
+def add_projections(matchup, game, holders, backups, weather_by_game, model, coefs, miss=None):
+    """Projections for this game's holders, incl. 'if he sits' backups.
+    `weather_by_game` {game_id: weather dict} must hold this game's weather.
+
+    Returns (matchup with projection, method, in_role_games, typical_miss added;
+    the long projection rows of the main holders, for grading).
+    `miss` = backtest.typical_miss rows (role, stat, typical_miss) or None.
+    """
+    main = projection.game_targets(game, holders)
+    targets = [main]
     for team, team_backups in backups.items():
         for _, backup_holders in team_backups:
             targets.append(projection.game_targets(game, {team: backup_holders}))
     targets = pl.concat(targets).unique(["team", "role", "player_id"])
+    columns = ["team", "role", "player_id", "stat", "projection", "method", "in_role_games"]
     if targets.height == 0:
-        return matchup.with_columns(pl.lit(None, dtype=pl.Float64).alias("projection"))
-    projected = projection.project_holders(targets, history, weather_info)
-    projected = projected.select("team", "role", "player_id", "projection", "in_role_games")
-    return matchup.join(projected, on=["team", "role", "player_id"], how="left",
-                        maintain_order="left")
+        return matchup.with_columns(pl.lit(None, dtype=pl.Float64).alias("projection"),
+                                    pl.lit(None, dtype=pl.String).alias("method"),
+                                    pl.lit(None, dtype=pl.Int64).alias("in_role_games"),
+                                    ), pl.DataFrame()
+    projected = projection.project_targets(targets, model, coefs, weather_by_game)
+    if miss is not None:
+        projected = projected.join(miss.select("role", "stat", "typical_miss"),
+                                   on=["role", "stat"], how="left")
+        columns.append("typical_miss")
+    matchup = matchup.join(projected.select(columns), on=["team", "role", "player_id", "stat"],
+                           how="left", maintain_order="left")
+    main_rows = projected.join(main.select("team", "role", "player_id"),
+                               on=["team", "role", "player_id"])
+    return matchup, main_rows
 
 
-def build_report_data(game, clean, role_stats, team_games, splits, weather_info, scoring="ppr",
+def week_grades(game, model, coefs, weather_by_game):
+    """Grade every projected holder of the game's week; return (this game's rows ranked,
+    number of holders graded).
+
+    Every game is projected with its own weather from `weather_by_game` (forecast before
+    kickoff, recorded after; missing -> schedule weather / neutral), the same way this
+    game's own table is, so a game's projections are identical inside and outside the pool.
+    """
+    week = projection.week_projections(model, game["season"], game["week"], coefs,
+                                       weather_by_game)
+    if week.height == 0:
+        return pl.DataFrame(), 0
+    graded = grades.grade_week(grades.main_stat_rows(week))
+    return grades.game_grades(graded, game["game_id"]), graded.height
+
+
+def grades_footnote(pool_size, week, neutral_games=()):
+    text = (f"Grades: projected main yds (QB pass, RB rush, WR/TE rec) of all {pool_size} "
+            f"projected holders in week {week}, every game. Expected = his projection ranked "
+            "within his role. Beats normal = projection / his season avg, ranked across the "
+            "holders whose main stat uses the formula; n/a when it uses his season avg (no "
+            "formula for this stat: the ratio would always be 1). Percentile bands: A+ top "
+            "5%, A next 10%, B next 20%, C middle 30%, D next 20%, F bottom 15%. Every game "
+            "uses its own weather (forecast before kickoff, recorded after; indoors neutral). "
+            f"* = fewer than {SMALL} games in this role or overall.")
+    if neutral_games:
+        text += (" No weather numbers (not recorded, forecast not out yet, or fetch failed), so neutral "
+                 f"70F / 0 mph was used for: {', '.join(neutral_games)}.")
+    return text
+
+
+def defense_last5(role_stats, teams, through_week):
+    """{defense: {"offense", "games", "summary"}} for both defenses of a game."""
+    league = defense.league_avg_by_role(role_stats, through_week)
+    away, home = teams
+    out = {}
+    for defense_team, offense in [(home, away), (away, home)]:
+        games = defense.last_games_by_role(role_stats, defense_team, through_week)
+        out[defense_team] = {"offense": offense, "games": games,
+                             "summary": defense.last_games_summary(games, league)}
+    return out
+
+
+def miss_for_week(results, game):
+    """(typical_miss rows, (season, first week, last week)) from the saved backtest,
+    weeks before the game's week only. (None, None) if there are none."""
+    if results is None:
+        return None, None
+    miss = backtest.typical_miss(results, game["season"], game["week"])
+    if miss.height == 0:
+        return None, None
+    return miss, (game["season"], miss["first_week"].min(), miss["last_week"].max())
+
+
+def build_report_data(game, clean, role_stats, team_games, splits, weather_info,
                       injury_data=None, projection_data=None, scheme_data=None):
     """Pure builder: every input already loaded. `game` = flag_primetime schedules row.
 
@@ -430,13 +507,15 @@ def build_report_data(game, clean, role_stats, team_games, splits, weather_info,
     cut (build_report passes through_week to primetime.load_splits).
     `injury_data`: {"injuries": df, "rosters": df, "downloaded": datetime} or
     None (= no injury check). Only rows for the game's own week are used.
-    `projection_data`: {"history": projection.load_history(), "backtest": saved
-    backtest results or None}, or None (= no projections).
+    `projection_data`: {"model": projection.load_model(), "backtest": saved backtest
+    results or None, optional "week_weather": weather.week_weather() output}, or None
+    (= no projections, no grades). Without week_weather, other games in the grading pool
+    use schedule weather.
     `scheme_data`: scheme.load_scheme_data(season) or None (= no scheme section).
     """
     through_week = game["week"] - 1
     header = build_header(game, weather_info)
-    report = Report(header=header, scoring=scoring, through_week=through_week)
+    report = Report(header=header, through_week=through_week)
     has_games = role_stats.filter(pl.col("week") <= through_week).height > 0
     if through_week < 1 or not has_games:
         report.message = (f"No prior games this season (week {game['week']} of "
@@ -460,12 +539,23 @@ def build_report_data(game, clean, role_stats, team_games, splits, weather_info,
 
     matchup = matchups.build_matchup(role_stats, clean, team_games, teams[0], teams[1],
                                      through_week, holders, backups)
+    miss_weeks = None
+    pool_size = None
     if projection_data is not None:
-        matchup = add_projections(matchup, game, holders, backups, weather_info,
-                                  projection_data["history"])
+        model = projection_data["model"]
+        coefs = projection.fit_for_week(model, game["season"], game["week"])
+        miss, miss_weeks = miss_for_week(projection_data["backtest"], game)
+        week_weather, neutral_games = projection_data.get("week_weather", ({}, []))
+        # This game always uses the weather shown in its header.
+        weather_by_game = {**week_weather, game["game_id"]: weather_info}
+        matchup, game_rows = add_projections(matchup, game, holders, backups, weather_by_game,
+                                             model, coefs, miss)
+        if game_rows.height:
+            report.grades, pool_size = week_grades(game, model, coefs, weather_by_game)
     report.team_table = team_table(matchup, team_games, through_week)
     report.positions = position_tables(matchup)
     report.splits = holder_splits(holders, splits)
+    report.defense_last5 = defense_last5(role_stats, teams, through_week)
     if scheme_data is not None:
         report.scheme = scheme.game_scheme(game, holders, scheme_data)
     # "if he sits" rows are alternatives, not extra matchups: keep them out of edge notes.
@@ -479,27 +569,29 @@ def build_report_data(game, clean, role_stats, team_games, splits, weather_info,
     injury_line = injury_footnote(injury_data, game["week"])
     report.footnotes = build_footnotes(data_week, game["season"], injury_line)
     if projection_data is not None:
-        report.footnotes.append(projection_footnote(projection_data["backtest"], game))
-        if projection_data["backtest"] is not None:
-            miss = backtest.typical_miss(projection_data["backtest"], game["week"])
-            report.typical_miss = miss[0] if miss else None
+        report.footnotes.append(projection_footnote(miss_weeks))
+        if pool_size:
+            report.footnotes.append(grades_footnote(pool_size, game["week"], neutral_games))
     return report
 
 
-def build_report(game_id, scoring="ppr", now=None, get=None):
-    """Load cached data for the game's season and build its Report."""
+def build_report(game_id, now=None, get=None, model=None):
+    """Load cached data for the game's season and build its Report.
+
+    `model` = projection.load_model(season) if already loaded (the slow part, ~10 s;
+    the app can cache it once per season), else it is loaded here.
+    """
     if get is None:
         get = requests.get  # looked up at call time so tests can patch it
     season = int(game_id[:4])
-    schedules, clean, role_stats, team_games = defense.load_inputs(season, SCORING[scoring])
+    schedules, clean, role_stats, team_games = defense.load_inputs(season)
     game_table = schedules.filter(pl.col("game_id") == game_id)
     if game_table.height == 0:
         raise ValueError(f"game_id {game_id} not in the {season} schedule")
     game = primetime.flag_primetime(game_table).row(0, named=True)
 
     through_week = game["week"] - 1
-    splits = primetime.load_splits(season=season, through_week=through_week,
-                                   scoring=SCORING[scoring])
+    splits = primetime.load_splits(season=season, through_week=through_week)
     weather_info = weather.weather_for_game(game_id, schedules=schedules, now=now, get=get)
     injury_data = {
         "injuries": ingest.load_injuries(season),
@@ -507,13 +599,14 @@ def build_report(game_id, scoring="ppr", now=None, get=None):
         "downloaded": ingest.cached_at("injuries", season),
     }
     projection_data = {
-        "history": projection.load_history(season, SCORING[scoring]),
-        "backtest": backtest.load_results(season, scoring),
+        "model": model or projection.load_model(season),
+        "backtest": backtest.load_results(),
+        "week_weather": weather.week_weather(schedules, game["week"], now=now, get=get),
     }
     scheme_data = None
     if season > scheme.PAST_SEASONS[-1]:  # coverage history must end before this season
         scheme_data = scheme.load_scheme_data(season)
-    return build_report_data(game, clean, role_stats, team_games, splits, weather_info, scoring,
+    return build_report_data(game, clean, role_stats, team_games, splits, weather_info,
                              injury_data, projection_data, scheme_data)
 
 
@@ -528,18 +621,16 @@ def _games(count, in_role=None, role=None):
     return text
 
 
-def stat_label(stat, scoring):
-    if stat == "fantasy_points":
-        return f"fantasy pts ({SCORING_LABEL[scoring]})"
+def stat_label(stat):
     return STAT_LABELS.get(stat, stat)
 
 
-def format_team_table(table, scoring):
+def format_team_table(table):
     rows = []
     for row in table.iter_rows(named=True):
         rows.append({
             "Offense": row["team"],
-            "Stat": stat_label(row["stat"], scoring),
+            "Stat": stat_label(row["stat"]),
             "Off avg": _fmt(row["player_avg"]),
             "Off rank": str(row["off_rank"]),
             "Off G": _games(row["player_games"]),
@@ -563,7 +654,12 @@ def _proj_text(row):
     return text
 
 
-def format_role_table(table, scoring):
+def _miss_text(row):
+    miss = row.get("typical_miss")
+    return "" if miss is None else f"±{miss:.1f}"
+
+
+def format_role_table(table):
     """Role / player / games shown on the first stat row of each player only."""
     rows = []
     last_key = None
@@ -583,9 +679,11 @@ def format_role_table(table, scoring):
             "Role": role if first else "",
             "Player": player if first else "",
             "G (in role)": _games(row["player_games"], row["games_in_role"], row["role"]) if first else "",
-            "Stat": stat_label(row["stat"], scoring),
+            "Stat": stat_label(row["stat"]),
             "Avg": _fmt(row["player_avg"]),
-            "Proj pts": _proj_text(row) if row["stat"] == "fantasy_points" else "",
+            "Proj": _proj_text(row),
+            "±": _miss_text(row),
+            "Method": projection.METHOD_LABEL.get(row.get("method"), ""),
             "Opp allows": _fmt(row["def_allowed"]) + ("*" if row["def_games"] < SMALL else ""),
             "Opp rank": "" if row["def_rank"] is None else str(row["def_rank"]),
             "Lg avg": _fmt(row["league_avg"]),
@@ -626,7 +724,7 @@ def injury_lines(report):
     return lines, all_rows
 
 
-def format_splits_table(splits, scoring):
+def format_splits_table(splits):
     rows = []
     for row in splits.iter_rows(named=True):
         prime_games = row["games_prime"] or 0
@@ -646,7 +744,7 @@ def format_splits_table(splits, scoring):
 
 
 def format_results_table(results):
-    """Results rows as strings: actual vs pre-game avg (and projection for fantasy pts)."""
+    """Results rows as strings: actual vs pre-game avg and projection."""
     rows = []
     last = None
     for row in results.iter_rows(named=True):
@@ -662,10 +760,85 @@ def format_results_table(results):
             "Pre-game avg": _fmt(row["player_avg"]),
             "Proj": _fmt(row["projection"]) if row["projection"] is not None else "",
             "Actual": actual,
+            "vs proj": "" if row["proj_miss"] is None else f"{row['proj_miss']:+.1f}",
             "vs avg": "" if row["actual"] is None else (
                 _pct(row["diff_pct"]) if row["diff_pct"] is not None else f"{row['diff']:+.1f}"),
         })
     return pl.DataFrame(rows)
+
+
+def _grade_text(grade, pct):
+    return "n/a" if grade is None else f"{grade} ({pct:.0f})"
+
+
+def format_grades_table(game_grades):
+    """Report.grades as strings, already ranked (best expected output first)."""
+    rows = []
+    for rank, row in enumerate(game_grades.iter_rows(named=True), start=1):
+        ratio = row["normal_ratio"]
+        rows.append({
+            "#": str(rank),
+            "Team": row["team"],
+            "Role": row["role"],
+            "Player": row["player_name"] + ("*" if row.get("small_sample") else ""),
+            "Stat": stat_label(row["stat"]),
+            "Proj": _fmt(row["projection"]),
+            "Season avg": _fmt(row["player_avg"]),
+            "Proj vs avg": "n/a" if ratio is None else _pct(ratio - 1),
+            "Expected (in role)": _grade_text(row["expected_grade"], row["expected_pct"]),
+            "Beats his normal": (f"n/a ({row['normal_note']})" if row.get("normal_note")
+                                 else _grade_text(row["normal_grade"], row["normal_pct"])),
+        })
+    return pl.DataFrame(rows)
+
+
+def format_last5_table(info, group):
+    """One defense's last-5 table for a position group: each role's 5 opposing
+    holders, then that role's 5-game avg, league avg and % vs league."""
+    games, summary = info["games"], info["summary"]
+    group_roles = POSITION_GROUPS[group]
+    stats = matchups.ROLE_STATS[group_roles[0]]  # same stat list within a group
+    rows = []
+    for role in group_roles:
+        for row in games.filter(pl.col("role") == role).iter_rows(named=True):
+            line = {"Role": role, "Wk": str(row["week"]), "Offense": row["offense"],
+                    "Player": row["player_name"]}
+            rows.append(line | {stat_label(stat): _fmt(row[stat]) for stat in stats})
+        role_summary = summary.filter(pl.col("role") == role)
+        if role_summary.height == 0:
+            continue
+        values = {r["stat"]: r for r in role_summary.iter_rows(named=True)}
+        count = role_summary["games"][0]
+        label = f"{count}-game avg" + ("*" if count < SMALL else "")  # count = games held
+        for name, key in [(label, "avg"), ("League avg", "league_avg"), ("vs league", "vs_league")]:
+            line = {"Role": role, "Wk": "", "Offense": "", "Player": name}
+            if key == "vs_league":
+                line |= {stat_label(stat): _pct(values[stat][key]) for stat in stats}
+            else:
+                line |= {stat_label(stat): _fmt(values[stat][key]) for stat in stats}
+            rows.append(line)
+    return pl.DataFrame(rows)
+
+
+def last5_lines(report):
+    """'Defense last 5 games' text section; [] when there is none."""
+    lines = []
+    for defense_team, info in report.defense_last5.items():
+        if info["games"].height == 0:
+            continue
+        weeks = sorted(set(info["games"]["week"].to_list()))
+        lines += ["", f"## {defense_team} defense: last {len(weeks)} games played "
+                  f"(weeks {', '.join(map(str, weeks))}) — what {info['offense']} faces", ""]
+        for group in POSITION_GROUPS:
+            table = format_last5_table(info, group)
+            if table.height:
+                lines += [f"### vs {group}", "", table_text(table), ""]
+    if lines:
+        lines.append("- Each row = the player who held that role against this defense that "
+                     "game (weekly roles). 'N-game avg' = the games in which someone held that "
+                     "role (marked * when fewer than 3). League avg = that role, this season "
+                     "to date.")
+    return lines
 
 
 def format_mix(mix, top=6):
@@ -912,7 +1085,6 @@ def render_text(report):
         "",
         f"- Kickoff: {header['kickoff']} — {header['slot']}",
         f"- Weather: {header['weather_note']}",
-        f"- Scoring: {SCORING_LABEL[report.scoring]}",
     ]
     final = score_text(header)
     if final:
@@ -932,11 +1104,16 @@ def render_text(report):
             lines += ["", table_text(format_injury_table(rows))]
 
     lines += ["", "## Team offense vs opponent defense (per game)", "",
-              table_text(format_team_table(report.team_table, report.scoring))]
+              table_text(format_team_table(report.team_table))]
     for group, table in report.positions.items():
         if table.height == 0:
             continue
-        lines += ["", f"## {group}", "", table_text(format_role_table(table, report.scoring))]
+        lines += ["", f"## {group}", "", table_text(format_role_table(table))]
+
+    if report.grades.height:
+        lines += ["", "## Grades (main yds stat, vs every projected holder this week)", "",
+                  table_text(format_grades_table(report.grades))]
+    lines += last5_lines(report)
 
     lines += scheme_lines(report)
 
@@ -946,7 +1123,7 @@ def render_text(report):
         title = "## Primetime splits (reference only: this game is in a regular slot)"
     lines += ["", title, ""]
     if report.splits.height:
-        lines.append(table_text(format_splits_table(report.splits, report.scoring)))
+        lines.append(table_text(format_splits_table(report.splits)))
     else:
         lines.append("No split data.")
 
@@ -967,7 +1144,6 @@ def main(argv=None):
     parser.add_argument("--game", help='"AWAY@HOME", e.g. "BUF@KC"')
     parser.add_argument("--week", type=int, help="week of the current season (default: current week)")
     parser.add_argument("--game-id", help="nflverse game_id, e.g. 2026_13_BUF_NE (any season)")
-    parser.add_argument("--scoring", choices=list(SCORING), default="ppr")
     args = parser.parse_args(argv)
 
     try:
@@ -978,7 +1154,7 @@ def main(argv=None):
             game_id = resolve_game_id(ingest.load_schedules(), args.game, week)
         else:
             parser.error("give --game AWAY@HOME (optionally --week N) or --game-id")
-        report = build_report(game_id, args.scoring)
+        report = build_report(game_id)
     except ValueError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

@@ -86,7 +86,7 @@ Notes from Phase 5 review (later):
   they look slightly better than a mid-week live report; a role with no replacement (e.g. QB1
   out, backup never started) disappears from its table with no line there, only in Injuries.
 
-Real-stats-first UI (fantasy pts kept, shown last; player page leads with "vs OPP defense").
+Real-stats-first UI (player page leads with "vs OPP defense"). Fantasy pts removed in Phase 9.
 UI review notes for later: on phones the primetime-splits and injuries tables still scroll sideways,
 and the player page's "His avg vs lg" column is off-screen (scrollable); the trend chart's avg label can
 sit on the line; the game log uses st.dataframe styling, unlike the HTML tables; a primetime split can
@@ -165,3 +165,27 @@ and 2025"; FTN 2026 has no coverage column). Usually released after the season e
 
 - [x] Weekly TD board logic (`tds.week_td_board`: top TD scorers by TD rate among injury-aware
   projected holders RB1-TE1, + each defense's most TD-prone role vs league avg). UI not wired yet.
+
+## Phase 9 — Real-stat projections, grades, defense last-5 (decisions: Preet, 2026-12-10)
+Pattern study 2023-2026 (13k pre-game holders, miss = actual - season avg going in):
+over/under <= 40 -> QB pass yds -23; wind 15+ -> QB -37, WR/TE -6; temp <= 45F -> QB -30, WR -4;
+RB rush yds barely move with weather/total. Teammates' misses ~uncorrelated (no crowd-out), QB1-WR1 +0.37.
+Blowouts (halftime margin) measured, then dropped by Preet.
+- [x] Remove fantasy points everywhere (defense, matchups, primetime, projection, backtest, report, app, tests, UI spec)
+- [x] Projection per real stat: walk-forward OLS per (role, stat) on 2023-2026 with player avg, recent avg,
+      games, defense allowed vs league, defense funnel, Vegas total + spread, wind, temp, home, primetime;
+      keep the plain avg for any stat where the formula doesn't beat it in the backtest
+- [x] Defense-funnel test (defense allows a lot to one role vs its other roles -> does that role beat his avg?)
+- [x] Grades A+..F (expected output in role, beats his normal), percentile bands, main yards stat
+- [x] Defense last-5 table per role (last 5 games played this season, all 7 roles) in report + game page
+- [x] stats-reviewer pass (3 blockers fixed + tested: stale typical miss, season-avg ties in
+      beats-normal grade -> n/a, mixed weather in the grading pool -> each game's own forecast/recorded weather)
+Results: formula clearly beats the season avg only for QB stats (pass yds MAE 71.4 -> 67.6); most others
+about equal (< 1.5%). Defense funnel: no help (not used). Vegas total + spread: small gain (kept).
+Fallback where the formula loses = season avg (user, 2026-12-10). ui-reviewer: phone widths fixed (verdict
+columns on-screen at 390px).
+Notes for later: STAT_METHOD picked on the same 2025-26 backtest (require a win in both seasons?);
+holder cache only invalidated by bumping `_v1` by hand; backtest uses closing lines + recorded weather
+(slightly optimistic vs a mid-week report); RB2/WR3 Expected grade ranks a season avg that includes
+higher-role games; player trend avg line spans all his teams while the header avg is this team only;
+badge tooltips don't work on touch.

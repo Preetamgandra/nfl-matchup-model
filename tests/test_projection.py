@@ -7,7 +7,6 @@ from polars.testing import assert_frame_equal
 
 from nflmodel import backtest, defense, matchups, projection, report
 from test_defense import toy_roles, toy_stats
-from test_report import fake_get
 
 EMPTY_INJURIES = pl.DataFrame(schema={"season": pl.Int32, "week": pl.Int32, "team": pl.String,
                                       "gsis_id": pl.String})
@@ -15,11 +14,11 @@ EMPTY_ROSTERS = pl.DataFrame(schema={"season": pl.Int32, "week": pl.Int32, "team
                                      "gsis_id": pl.String, "status": pl.String})
 
 # Weeks 1-5: KC vs DEN and BUF vs NE every week. One WR1 per team.
-# KC's WR1 scores 10, 20, 30, 40, 50; everyone else scores 8 every week.
+# KC's WR1 has 10, 20, 30, 40, 50 rec yds; everyone else 8 every week.
 TEAMS = [("KC", "DEN"), ("BUF", "NE")]
 
 
-def toy_history(kc_points=(10, 20, 30, 40, 50), weeks=5, wind=(5, 5, 5, 5, 5)):
+def toy_history(kc_yards=(10, 20, 30, 40, 50), weeks=5, wind=(5, 5, 5, 5, 5)):
     stat_rows, role_rows, games = [], [], []
     for week in range(1, weeks + 1):
         for home, away in TEAMS:
@@ -28,11 +27,12 @@ def toy_history(kc_points=(10, 20, 30, 40, 50), weeks=5, wind=(5, 5, 5, 5, 5)):
                           "gameday": f"2026-09-{week + 10:02d}", "gametime": "13:00",
                           "weekday": "Sunday", "location": "Home", "home_team": home,
                           "away_team": away, "roof": "outdoors", "temp": 60.0,
-                          "wind": float(wind[week - 1])})
+                          "wind": float(wind[week - 1]), "spread_line": 3.0,
+                          "total_line": 44.0})
             for team, opp in [(home, away), (away, home)]:
                 player = f"{team.lower()}_wr"
-                points = kc_points[week - 1] if team == "KC" else 8
-                stat_rows.append((game_id, week, team, opp, player, {"fantasy_points": points}))
+                yards = kc_yards[week - 1] if team == "KC" else 8
+                stat_rows.append((game_id, week, team, opp, player, {"receiving_yards": yards}))
                 role_rows.append((game_id, week, team, opp, "WR1", player))
     clean = toy_stats(stat_rows)
     role_stats = defense.role_game_stats(toy_roles(role_rows), clean)
@@ -49,18 +49,27 @@ def targets(rows):
     """rows: (week, team, opponent, role, player_id)."""
     return pl.DataFrame(
         [{"season": 2026, "week": w, "game_id": f"2026_{w:02d}_{away}_{home}", "team": t,
-          "opponent": o, "role": r, "player_id": p}
+          "opponent": o, "role": r, "player_id": p, "player_name": p}
          for w, t, o, r, p in rows
          for home, away in TEAMS if t in (home, away)]
     )
 
 
-def features_for(history, rows):
-    return projection.build_features(targets(rows), history["log"], history["role_stats"],
-                                     history["schedules"])
+def features_for(history, rows, stat="receiving_yards"):
+    features = projection.build_features(targets(rows), history["log"], history["role_stats"],
+                                         history["schedules"])
+    return features.filter(pl.col("stat") == stat)
 
 
 # ---------- features ----------
+
+def test_one_row_per_stat_in_the_role_list():
+    history = toy_history()
+    features = projection.build_features(targets([(5, "KC", "DEN", "WR1", "kc_wr")]),
+                                         history["log"], history["role_stats"],
+                                         history["schedules"])
+    assert sorted(features["stat"]) == sorted(matchups.ROLE_STATS["WR1"])
+
 
 def test_player_avg_recent_avg_and_games_use_earlier_weeks_only():
     history = toy_history()
@@ -71,7 +80,8 @@ def test_player_avg_recent_avg_and_games_use_earlier_weeks_only():
     assert row["has_history"]
 
     form = projection.player_form(history["log"], 2026, 6)  # weeks 1-5
-    kc = form.filter(pl.col("player_id") == "kc_wr").row(0, named=True)
+    kc = form.filter(pl.col("player_id") == "kc_wr", pl.col("stat") == "receiving_yards")
+    kc = kc.row(0, named=True)
     assert kc["player_avg"] == pytest.approx(30.0)
     assert kc["recent_avg"] == pytest.approx(35.0)  # weeks 2-5 only
 
@@ -86,6 +96,23 @@ def test_defense_allowed_and_league_avg_as_of_last_week():
     assert row["def_diff"] == pytest.approx(-1.75)
 
 
+def test_funnel_compares_a_role_with_the_defenses_other_roles():
+    allowed = pl.DataFrame({
+        "opponent": ["DEN", "DEN", "DEN"], "role": ["WR1", "WR2", "QB1"],
+        "def_games": [4, 4, 4], "stat": ["receiving_yards", "receiving_yards", "passing_yards"],
+        "def_allowed": [90.0, 30.0, 250.0],
+    })
+    league = pl.DataFrame({"role": ["WR1", "WR2", "QB1"],
+                           "stat": ["receiving_yards", "receiving_yards", "passing_yards"],
+                           "league_avg": [60.0, 60.0, 200.0]})
+    funnel = projection.add_funnel(allowed, league)
+    values = dict(zip(funnel["role"], funnel["funnel"]))
+    # Ratios 1.5 and 0.5, mean 1.0 -> WR1 +50%, WR2 -50%. Only role with pass yds -> 0.
+    assert values["WR1"] == pytest.approx(0.5)
+    assert values["WR2"] == pytest.approx(-0.5)
+    assert values["QB1"] == pytest.approx(0.0)
+
+
 def test_no_player_history_falls_back_to_league_avg_for_role():
     history = toy_history()
     row = features_for(history, [(3, "KC", "DEN", "WR1", "new_guy")]).row(0, named=True)
@@ -93,7 +120,7 @@ def test_no_player_history_falls_back_to_league_avg_for_role():
     assert row["games_played"] == 0
     assert row["player_avg"] == pytest.approx(9.75)
     assert row["recent_avg"] == pytest.approx(9.75)
-    assert projection.predict_baseline(pl.DataFrame([row]))[0] == pytest.approx(9.75)
+    assert row["role_avg"] == pytest.approx(9.75)
 
 
 def test_in_role_average_counts_higher_roles_and_pads_short_samples():
@@ -102,11 +129,11 @@ def test_in_role_average_counts_higher_roles_and_pads_short_samples():
     # (this also guards against unsigned-integer wraparound in the padding math).
     row = features_for(history, [(5, "KC", "DEN", "WR1", "kc_wr")]).row(0, named=True)
     assert row["in_role_games"] == 4
-    assert projection.predict_in_role(pl.DataFrame([row]))[0] == pytest.approx(25)
+    assert row["role_avg"] == pytest.approx(25)
     # As WR2 his WR1 games count too (higher role, same position).
     row = features_for(history, [(5, "KC", "DEN", "WR2", "kc_wr")]).row(0, named=True)
     assert row["in_role_games"] == 4
-    # Week 2: one game (10 pts) -> padded with 2 x his own season avg.
+    # Week 2: one game (10 yds) -> padded with 2 x his own season avg.
     row = features_for(history, [(2, "KC", "DEN", "WR1", "kc_wr")]).row(0, named=True)
     assert row["in_role_games"] == 1
     assert row["role_avg"] == pytest.approx((10 + 2 * row["player_avg"]) / 3)
@@ -137,64 +164,105 @@ def test_dome_and_missing_weather_get_neutral_fill():
     assert filled["wind_mph"].to_list() == [0, 0, 18, 0]
 
 
-def test_game_context_home_away_and_primetime():
+def test_apply_weather_per_game_with_indoor_and_missing_neutral():
+    features = pl.DataFrame({"game_id": ["cold", "dome", "no_numbers", "not_given"],
+                             "temp_f": [60.0] * 4, "wind_mph": [5.0] * 4})
+    weather_by_game = {
+        "cold": {"roof": "outdoors", "temp_f": 20.0, "wind_mph": 18.0},
+        "dome": {"roof": "dome", "temp_f": None, "wind_mph": None},
+        "no_numbers": {"roof": "outdoors", "temp_f": None, "wind_mph": None},
+    }
+    out = projection.apply_weather(features, weather_by_game)
+    assert out["temp_f"].to_list() == [20.0, 70.0, 70.0, 60.0]  # not_given keeps schedule
+    assert out["wind_mph"].to_list() == [18.0, 0.0, 0.0, 5.0]
+    assert out.columns == features.columns
+
+
+def test_game_context_home_away_primetime_and_vegas_lines():
     history = toy_history()
-    context = projection.game_context(history["schedules"].filter(pl.col("week") == 1))
-    kc = context.filter(pl.col("team") == "KC").row(0, named=True)
-    den = context.filter(pl.col("team") == "DEN").row(0, named=True)
+    week1 = history["schedules"].filter(pl.col("week") == 1)
+    # A second game with no lines yet: spread 0, total = mean of the known totals.
+    no_line = week1.head(1).with_columns(pl.lit("g_new").alias("game_id"),
+                                         pl.lit(None, dtype=pl.Float64).alias("spread_line"),
+                                         pl.lit(None, dtype=pl.Float64).alias("total_line"))
+    context = projection.game_context(pl.concat([week1, no_line]))
+    kc = context.filter(pl.col("team") == "KC", pl.col("game_id") != "g_new").row(0, named=True)
+    den = context.filter(pl.col("team") == "DEN", pl.col("game_id") != "g_new").row(0, named=True)
     assert (kc["is_home"], den["is_home"]) == (1.0, 0.0)
     assert kc["is_primetime"] == 0.0  # Sunday 1 PM
     assert kc["wind_mph"] == 5.0
+    # spread_line 3.0 = home team (KC) favored by 3 -> KC +3, DEN -3.
+    assert (kc["team_spread"], den["team_spread"]) == (3.0, -3.0)
+    assert kc["total_line"] == 44.0
+    new = context.filter(pl.col("game_id") == "g_new", pl.col("team") == "KC").row(0, named=True)
+    assert (new["team_spread"], new["total_line"]) == (0.0, 44.0)
 
 
 def test_player_avg_matches_report_player_games_on_real_data():
-    """The baseline must equal the Avg the report shows."""
+    """The season avg feature must equal the Avg the report shows, for every stat."""
     schedules, clean, role_stats, _ = defense.load_inputs(2026)
     log = projection.player_game_log(clean, role_stats)
     holders = matchups.projected_role_holders(role_stats, "HOU", 12)
     rows = [{"season": 2026, "week": 13, "game_id": "2026_13_HOU_PIT", "team": "HOU",
-             "opponent": "PIT", "role": r["role"], "player_id": r["player_id"]}
+             "opponent": "PIT", "role": r["role"], "player_id": r["player_id"],
+             "player_name": r["player_name"]}
             for r in holders.iter_rows(named=True)]
     feats = projection.build_features(pl.DataFrame(rows).with_columns(
         pl.col("season", "week").cast(pl.Int32)), log, role_stats, schedules)
     for row in feats.iter_rows(named=True):
         games = matchups.player_games(clean, role_stats, "HOU", row["player_id"], 12)
-        assert row["player_avg"] == pytest.approx(games["fantasy_points"].mean())
+        assert row["player_avg"] == pytest.approx(games[row["stat"]].mean())
         assert row["games_played"] == games.height
 
 
-# ---------- the three approaches ----------
+# ---------- the formula ----------
 
-def test_matchup_adjustment_math():
-    features = pl.DataFrame({"player_avg": [10.0, 10.0, 10.0], "def_allowed": [12.0, 12.0, 8.0],
-                             "league_avg": [10.0, 10.0, 10.0], "def_games": [4, 0, 4]})
-    # +20% defense, 4 games, shrink 4 -> weight 0.5 -> +10%
-    assert projection.predict_matchup(features).to_list() == pytest.approx([11.0, 10.0, 9.0])
-    # no shrinking -> full +20%
-    assert projection.predict_matchup(features, shrink_games=0).to_list() == pytest.approx(
-        [12.0, 10.0, 8.0])
-
-
-def test_regression_recovers_known_coefficients():
+def test_formula_recovers_known_coefficients_per_role_and_stat():
     rng = np.random.default_rng(0)
     n = 200
-    data = {name: rng.normal(size=n) for name in projection.NUMERIC_FEATURES}
-    roles = [projection.ROLES[i % len(projection.ROLES)] for i in range(n)]
-    for role in projection.ROLES:
-        data[f"role_{role}"] = [1.0 if r == role else 0.0 for r in roles]
-    true = {name: float(i) for i, name in enumerate(projection.FEATURES)}
-    frame = pl.DataFrame(data)
-    points = sum(frame[name] * value for name, value in true.items())
-    frame = frame.with_columns(
-        points.alias("fantasy_points"), pl.lit(2026).alias("season"), pl.lit(5).alias("week"),
-        pl.lit("g").alias("game_id"), pl.lit("KC").alias("team"), pl.Series("role", roles),
-        pl.lit(1.0).alias("league_avg"),
-    )
-    coefs = projection.fit_regression(frame)
-    for name in projection.FEATURES:
-        assert coefs[name] == pytest.approx(true[name], abs=1e-8)
-    assert projection.predict_regression(frame, coefs).to_list() == pytest.approx(
-        frame["fantasy_points"].to_list())
+    frames = []
+    truths = {("WR1", "receiving_yards"): 1.0, ("QB1", "passing_yards"): 5.0}
+    for (role, stat), scale in truths.items():
+        data = {name: rng.normal(size=n) for name in projection.FORMULA_FEATURES}
+        frame = pl.DataFrame(data)
+        actual = scale * (2.0 + sum(frame[name] * i for i, name in
+                                    enumerate(projection.FORMULA_FEATURES)))
+        frames.append(frame.with_columns(
+            actual.alias("actual"), pl.lit(2026).alias("season"), pl.lit(5).alias("week"),
+            pl.lit("g").alias("game_id"), pl.lit("KC").alias("team"), pl.lit(role).alias("role"),
+            pl.lit(stat).alias("stat"), pl.lit(1.0).alias("league_avg")))
+    train = pl.concat(frames)
+    coefs = projection.fit_formula(train)
+    for (role, stat), scale in truths.items():
+        assert coefs[(role, stat)]["intercept"] == pytest.approx(2.0 * scale)
+        for i, name in enumerate(projection.FORMULA_FEATURES):
+            assert coefs[(role, stat)][name] == pytest.approx(i * scale, abs=1e-8)
+    predicted = projection.predict_formula(train, coefs)
+    assert predicted.to_list() == pytest.approx(train["actual"].clip(lower_bound=0).to_list())
+    # Too few rows -> no formula for that (role, stat); only fit the pairs asked for.
+    assert projection.fit_formula(train, min_rows=n + 1) == {}
+    only_qb = projection.fit_formula(train, pairs={("QB1", "passing_yards")})
+    assert list(only_qb) == [("QB1", "passing_yards")]
+
+
+def test_add_projection_uses_formula_only_where_chosen():
+    features = pl.DataFrame({"role": ["WR1", "WR1", "TE1"],
+                             "stat": ["receiving_yards", "total_tds", "receiving_yards"],
+                             "player_avg": [60.0, 0.5, 40.0], "x": [1.0, 1.0, 1.0]})
+    coefs = {("WR1", "receiving_yards"): {"intercept": 70.0, "x": 0.0},
+             ("WR1", "total_tds"): {"intercept": 0.9, "x": 0.0}}
+    methods = {("WR1", "receiving_yards"): "formula", ("TE1", "receiving_yards"): "formula"}
+    out = projection.add_projection(features, coefs, methods)
+    # WR1 rec yds: formula. WR1 TDs: formula not chosen -> season avg.
+    # TE1 rec yds: chosen but no coefficients -> season avg.
+    assert out["projection"].to_list() == [70.0, 0.5, 40.0]
+    assert out["method"].to_list() == ["formula", "season_avg", "season_avg"]
+
+
+def test_stat_method_only_names_real_role_stats():
+    for (role, stat), method in projection.STAT_METHOD.items():
+        assert stat in matchups.ROLE_STATS[role]
+        assert method == "formula"
 
 
 def test_walk_forward_split():
@@ -206,49 +274,80 @@ def test_walk_forward_split():
 
 # ---------- backtest ----------
 
-def test_actual_points_zero_when_he_did_not_play():
-    log = pl.DataFrame({"game_id": ["g"], "player_id": ["a"], "fantasy_points": [12.0]})
-    picked = pl.DataFrame({"game_id": ["g", "g"], "player_id": ["a", "hurt"]})
-    result = projection.actual_points(picked, log).sort("player_id")
-    assert result["fantasy_points"].to_list() == [12.0, 0.0]
+def test_actuals_zero_when_he_did_not_play():
+    log = pl.DataFrame({"game_id": ["g"], "player_id": ["a"],
+                        **{stat: [0.0] for stat in projection.STATS}})
+    log = log.with_columns(pl.lit(12.0).alias("receiving_yards"))
+    picked = pl.DataFrame({"game_id": ["g", "g"], "player_id": ["a", "hurt"],
+                           "stat": ["receiving_yards", "receiving_yards"]})
+    result = projection.add_actuals(picked, log).sort("player_id")
+    assert result["actual"].to_list() == [12.0, 0.0]
     assert result["played"].to_list() == [True, False]
 
 
-def test_metrics_and_best_approach():
-    df = pl.DataFrame({"fantasy_points": [2.0, 2.0, 4.0], "pred": [1.0, 3.0, 4.0]})
-    m = backtest.metrics(df, "pred")
-    assert m["mae"] == pytest.approx(2 / 3)
-    assert m["rmse"] == pytest.approx((2 / 3) ** 0.5)
-    assert m["bias"] == pytest.approx(0.0)
+def toy_results():
+    """Two WR1 rec-yds rows (weeks 4, 5) where the formula is best, two TD rows where it isn't."""
+    base = {"season": [2026] * 4, "week": [4, 5, 4, 5], "role": ["WR1"] * 4,
+            "stat": ["receiving_yards", "receiving_yards", "total_tds", "total_tds"],
+            "actual": [50.0, 70.0, 1.0, 0.0], "funnel": [0.1, -0.1, 0.1, -0.1]}
+    preds = {"pred_season_avg": [40.0, 80.0, 0.5, 0.5], "pred_in_role": [44.0, 80.0, 0.5, 0.5],
+             "pred_formula": [50.0, 68.0, 0.9, 0.4], "pred_with_funnel": [50.0, 68.0, 0.9, 0.4],
+             "pred_no_vegas": [45.0, 75.0, 0.9, 0.4], "pred_used": [50.0, 68.0, 0.5, 0.5]}
+    return pl.DataFrame(base | preds)
 
-    results = pl.DataFrame({"eval": ["end_to_end"] * 2, "week": [4, 5], "role": ["WR1"] * 2,
-                            "fantasy_points": [10.0, 10.0], "pred_baseline": [12.0, 8.0],
-                            "pred_in_role": [14.0, 13.0],
-                            "pred_matchup": [12.0, 8.0], "pred_regression": [15.0, 12.0]})
-    assert backtest.best_approach(results) == "baseline"  # tie with matchup -> simpler one
-    assert backtest.typical_miss(results, 5, "baseline") == (pytest.approx(2.0), 4, 4)
-    assert backtest.typical_miss(results, 4, "baseline") is None  # nothing before week 4
+
+def test_pair_table_and_chosen_methods():
+    table = backtest.pair_table(toy_results())
+    yards = table.filter(pl.col("stat") == "receiving_yards").row(0, named=True)
+    assert yards["season_avg"] == pytest.approx(10.0)
+    assert yards["in_role"] == pytest.approx(8.0)
+    assert yards["formula"] == pytest.approx(1.0)
+    assert yards["formula_wins"]
+    tds = table.filter(pl.col("stat") == "total_tds").row(0, named=True)
+    assert tds["formula"] == pytest.approx(0.25) and tds["in_role"] == pytest.approx(0.5)
+    assert backtest.chosen_methods(table) == {("WR1", "receiving_yards"): "formula",
+                                                 ("WR1", "total_tds"): "formula"}
+    lines = backtest.variant_summary(table)
+    assert "defense funnel" in lines[0] and "tied 2 of 2" in lines[0]
+    assert "Vegas" in lines[1] and "helped 1" in lines[1]
+
+
+def test_typical_miss_uses_only_earlier_weeks():
+    miss = backtest.typical_miss(toy_results(), 2026, 5)  # week 4 only
+    yards = miss.filter(pl.col("stat") == "receiving_yards").row(0, named=True)
+    assert yards["typical_miss"] == pytest.approx(0.0)  # 50 vs 50
+    assert (yards["first_week"], yards["last_week"]) == (4, 4)
+    assert backtest.typical_miss(toy_results(), 2026, 4).height == 0
+
+
+def test_typical_miss_ignores_a_stale_saved_pred_used():
+    # WR1 rec yds uses the formula, WR1 TDs the season avg (current STAT_METHOD).
+    stale = toy_results().with_columns(pl.lit(999.0).alias("pred_used"))  # old fallback values
+    miss = backtest.typical_miss(stale, 2026, 6)
+    by_stat = dict(zip(miss["stat"], miss["typical_miss"]))
+    assert by_stat["receiving_yards"] == pytest.approx((0 + 2) / 2)  # formula 50, 68
+    assert by_stat["total_tds"] == pytest.approx((0.5 + 0.5) / 2)    # season avg 0.5, 0.5
 
 
 def test_toy_backtest_week_predictions():
     history = toy_history()
     training = projection.training_rows(history)
-    rows = backtest.backtest_week(history, training, 2026, 5)
-    kc = rows.filter(pl.col("eval") == "end_to_end", pl.col("team") == "KC").row(0, named=True)
-    assert kc["pred_baseline"] == pytest.approx(25.0)
-    assert kc["fantasy_points"] == 50.0 and kc["played"]
-    assert set(rows["eval"]) == {"model", "end_to_end"}
-    assert rows.filter(pl.col("eval") == "model").height == 4  # 4 WR1s in week 5
+    rows = backtest.backtest_week(training, 2026, 5)
+    kc = rows.filter(pl.col("team") == "KC", pl.col("stat") == "receiving_yards").row(0, named=True)
+    assert kc["pred_season_avg"] == pytest.approx(25.0)
+    assert kc["pred_used"] == pytest.approx(25.0)  # too few rows for a formula -> in-role avg
+    assert kc["actual"] == 50.0 and kc["played"]
+    assert rows.filter(pl.col("stat") == "receiving_yards").height == 4  # 4 WR1s in week 5
 
 
 def leakage_check(history, changed, week):
-    """Predictions for `week` must be identical; only the actual points may differ."""
-    pred_columns = backtest.PREDICTION_COLUMNS
-    keys = ["eval", "game_id", "team", "role", "player_id"]
+    """Predictions for `week` must be identical; only the actual stats may differ."""
+    pred_columns = [f"pred_{p}" for p in backtest.PREDICTIONS] + ["pred_used"]
+    keys = ["game_id", "team", "role", "player_id", "stat"]
     rows = []
     for data in [history, changed]:
         training = projection.training_rows(data)
-        rows.append(backtest.backtest_week(data, training, 2026, week).sort(keys))
+        rows.append(backtest.backtest_week(training, 2026, week).sort(keys))
     # Tolerance 1e-9 only absorbs float summation order (polars group_by on
     # differently-filtered frames); any real leak moves predictions by far more.
     assert_frame_equal(rows[0].select(keys + pred_columns), rows[1].select(keys + pred_columns),
@@ -258,20 +357,20 @@ def leakage_check(history, changed, week):
 
 def test_toy_changing_week_w_and_later_does_not_change_week_w_predictions():
     history = toy_history()
-    changed = toy_history(kc_points=(10, 20, 30, 999, 999), wind=(5, 5, 5, 5, 40))  # week 5 wind
+    changed = toy_history(kc_yards=(10, 20, 30, 999, 999), wind=(5, 5, 5, 5, 40))  # week 5 wind
     rows = leakage_check(history, changed, week=4)
-    assert rows[0]["fantasy_points"].to_list() != rows[1]["fantasy_points"].to_list()
+    assert rows[0]["actual"].to_list() != rows[1]["actual"].to_list()
 
 
 def test_real_changing_week_w_and_later_does_not_change_week_w_predictions():
-    """2026 only (prior_seasons=0, keeps it fast). Week 8 and later: points scrambled,
+    """2026 only (prior_seasons=0, keeps it fast). Week 8 and later: stats scrambled,
     weeks 9+ removed, week-9+ injuries/rosters removed, week-9+ weather changed.
-    Week 8's own injury report and game weather are pre-game inputs (a live
-    report has them as the injury report and forecast), so they stay."""
+    Week 8's own injury report, game weather and Vegas lines are pre-game inputs
+    (a live report has them), so they stay."""
     week = 8
     history = projection.load_history(2026, prior_seasons=0)
-    scramble = pl.when(pl.col("week") >= week).then(pl.col("fantasy_points") * 3 + 5).otherwise(
-        pl.col("fantasy_points"))
+    scramble = [pl.when(pl.col("week") >= week).then(pl.col(stat) * 3 + 5).otherwise(pl.col(stat))
+                for stat in projection.STATS]
     changed = {
         "log": history["log"].filter(pl.col("week") <= week).with_columns(scramble),
         "role_stats": history["role_stats"].filter(pl.col("week") <= week).with_columns(scramble),
@@ -284,31 +383,14 @@ def test_real_changing_week_w_and_later_does_not_change_week_w_predictions():
     history = {**history, "log": history["log"].filter(pl.col("week") <= week)}
     history["role_stats"] = history["role_stats"].filter(pl.col("week") <= week)
     rows = leakage_check(history, changed, week)
-    assert rows[0].height > 300  # both evals, all 32 teams
-    assert rows[0]["fantasy_points"].sum() != rows[1]["fantasy_points"].sum()
+    assert rows[0].select("team", "role").unique().height > 150  # every team not on bye
+    assert rows[0]["pred_formula"].null_count() < rows[0].height  # the formula was fit
+    assert rows[0]["actual"].sum() != rows[1]["actual"].sum()
 
 
 # ---------- report ----------
 
 def test_report_footnote_with_and_without_backtest():
-    game = {"season": 2026, "week": 6}
-    assert "No backtest weeks before week 6" in report.projection_footnote(None, game)
-    results = pl.DataFrame({"eval": ["end_to_end"] * 3, "week": [4, 5, 6],
-                            "fantasy_points": [10.0, 10.0, 0.0], "pred_baseline": [12.0, 13.0, 50.0]})
-    note = report.projection_footnote(results, game, approach="baseline")
-    assert "±2.5 pts" in note and "2026 weeks 4-5" in note  # week 6 itself is not used
-
-
-def test_real_report_shows_projection_for_every_holder():
-    data = report.build_report("2026_13_HOU_PIT", get=fake_get)
-    fantasy = pl.concat(data.positions.values()).filter(pl.col("stat") == "fantasy_points")
-    assert fantasy["projection"].null_count() == 0
-    # Default approach is the in-role avg: a player who held this exact top role in
-    # every game he played (e.g. QB1 11 of 11) is projected at his season avg.
-    always_in_role = fantasy.filter(pl.col("role").str.ends_with("1"),
-                                    pl.col("games_in_role") == pl.col("player_games"))
-    assert always_in_role.height > 0
-    assert always_in_role["projection"].to_list() == pytest.approx(
-        always_in_role["player_avg"].to_list())
-    text = report.render_text(data)
-    assert "Proj pts" in text and "Proj pts = projection" in text
+    assert "No backtest saved" in report.projection_footnote(None)
+    note = report.projection_footnote((2026, 3, 5))
+    assert "2026 weeks 3-5" in note and "pass yds (gross)" in note

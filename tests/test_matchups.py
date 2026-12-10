@@ -17,13 +17,13 @@ def test_pct_vs_league():
 
 
 def test_matchup_row_edges_and_small_sample():
-    row = matchups.matchup_row("KC", "DEN", "RB1", "x", 2, "fantasy_points",
+    row = matchups.matchup_row("KC", "DEN", "RB1", "x", 2, "receiving_yards",
                                player_avg=15, league_avg=10, def_games=5,
                                def_allowed=8, def_rank=3)
     assert row["player_vs_league"] == pytest.approx(0.5)
     assert row["defense_vs_league"] == pytest.approx(-0.2)  # tough defense
     assert row["small_sample"]  # player has only 2 games
-    row = matchups.matchup_row("KC", "DEN", "RB1", "x", 3, "fantasy_points", 15, 10, 3, 8, 3)
+    row = matchups.matchup_row("KC", "DEN", "RB1", "x", 3, "receiving_yards", 15, 10, 3, 8, 3)
     assert not row["small_sample"]
 
 
@@ -80,11 +80,11 @@ def test_projected_holder_recent_tie_goes_to_latest_starter():
 def test_build_matchup_uses_only_past_weeks():
     # KC RB1 "a" in weeks 1-2 vs other teams; week 3 is the game itself (must not leak).
     stats = toy_stats([
-        ("g1", 1, "KC", "BUF", "a", {"fantasy_points": 10}),
-        ("g2", 2, "KC", "NE", "a", {"fantasy_points": 20}),
-        ("g3", 3, "KC", "DEN", "a", {"fantasy_points": 99}),
-        ("g1b", 1, "MIA", "DEN", "m", {"fantasy_points": 30}),
-        ("g2b", 2, "NYJ", "DEN", "n", {"fantasy_points": 0}),
+        ("g1", 1, "KC", "BUF", "a", {"receiving_yards": 10}),
+        ("g2", 2, "KC", "NE", "a", {"receiving_yards": 20}),
+        ("g3", 3, "KC", "DEN", "a", {"receiving_yards": 99}),
+        ("g1b", 1, "MIA", "DEN", "m", {"receiving_yards": 30}),
+        ("g2b", 2, "NYJ", "DEN", "n", {"receiving_yards": 0}),
     ])
     weekly = toy_roles([
         ("g1", 1, "KC", "BUF", "RB1", "a"),
@@ -98,7 +98,7 @@ def test_build_matchup_uses_only_past_weeks():
                                       "opponent": pl.String, "rush_yards": pl.Float64,
                                       "pass_yards": pl.Float64, "points": pl.Float64})
     table = matchups.build_matchup(role_stats, stats, team_games, "KC", "DEN", through_week=2)
-    row = table.filter(pl.col("team") == "KC", pl.col("stat") == "fantasy_points").row(0, named=True)
+    row = table.filter(pl.col("team") == "KC", pl.col("stat") == "receiving_yards").row(0, named=True)
     assert row["player_avg"] == pytest.approx(15.0)  # (10 + 20) / 2, week 3's 99 excluded
     assert row["league_avg"] == pytest.approx(15.0)  # (10 + 20 + 30 + 0) / 4
     assert row["def_allowed"] == pytest.approx(15.0)  # DEN: (30 + 0) / 2
@@ -126,10 +126,10 @@ def test_real_week13_matchup():
 
 def test_player_game_log_keeps_both_teams_roles_and_slots():
     stats = toy_stats([
-        ("g1", 1, "KC", "DEN", "a", {"fantasy_points": 10, "targets": 6}),
-        ("g3", 3, "LV", "KC", "a", {"fantasy_points": 7}),  # traded, no tracked role
-        ("g4", 4, "LV", "SF", "a", {"fantasy_points": 30}),  # after through_week
-        ("g1", 1, "KC", "DEN", "b", {"fantasy_points": 99}),
+        ("g1", 1, "KC", "DEN", "a", {"receiving_yards": 10, "targets": 6}),
+        ("g3", 3, "LV", "KC", "a", {"receiving_yards": 7}),  # traded, no tracked role
+        ("g4", 4, "LV", "SF", "a", {"receiving_yards": 30}),  # after through_week
+        ("g1", 1, "KC", "DEN", "b", {"receiving_yards": 99}),
     ]).with_columns(pl.lit("WR").alias("position"))
     weekly = toy_roles([
         ("g1", 1, "KC", "DEN", "WR1", "a"),
@@ -147,5 +147,5 @@ def test_player_game_log_keeps_both_teams_roles_and_slots():
     assert log["is_home"].to_list() == [False, False, True]
     assert log["role"].to_list() == [None, "WR1", "WR1"]
     assert log["slot"].to_list() == [None, None, "SNF"]
-    assert log["fantasy_points"].to_list() == [7.0, 0.0, 10.0]
+    assert log["receiving_yards"].to_list() == [7.0, 0.0, 10.0]
     assert log["targets"].to_list() == [0.0, 0.0, 6.0]

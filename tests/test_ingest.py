@@ -98,9 +98,11 @@ def test_schedules_unique_game_id(data):
 def test_player_stats_unique_player_game(data):
     stats = data["player_stats"]
     # nflverse adds one null-player_id row per week for unattributed team
-    # penalties/safeties. Make sure those rows carry no fantasy points.
+    # penalties/safeties. Make sure those rows carry no player stats.
     no_id = stats.filter(pl.col("player_id").is_null())
-    assert no_id["fantasy_points_ppr"].fill_null(0).sum() == 0
+    for column in ["passing_yards", "rushing_yards", "receiving_yards", "rushing_tds",
+                   "receiving_tds"]:
+        assert no_id[column].fill_null(0).sum() == 0
     assert_unique(stats.filter(pl.col("player_id").is_not_null()), ["player_id", "game_id"])
 
 

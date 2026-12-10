@@ -10,36 +10,13 @@ Rules (see AGENTS.md):
 """
 
 import polars as pl
+import polars.selectors as cs
 
 from nflmodel import ingest, roles
 
-# Fantasy points per unit of each player_stats column. Default is PPR.
-# This matches nflverse's fantasy_points_ppr exactly on 2026 data: fumbles lost
-# are sack + rushing + receiving fumbles lost (NOT fumbles_lost_total), and
-# special-teams TDs count 6.
-PPR = {
-    "passing_yards": 0.04,
-    "passing_tds": 4,
-    "passing_interceptions": -2,
-    "rushing_yards": 0.1,
-    "rushing_tds": 6,
-    "receptions": 1.0,
-    "receiving_yards": 0.1,
-    "receiving_tds": 6,
-    "special_teams_tds": 6,
-    "sack_fumbles_lost": -2,
-    "rushing_fumbles_lost": -2,
-    "receiving_fumbles_lost": -2,
-    "passing_2pt_conversions": 2,
-    "rushing_2pt_conversions": 2,
-    "receiving_2pt_conversions": 2,
-}
-HALF_PPR = {**PPR, "receptions": 0.5}
-STANDARD = {**PPR, "receptions": 0.0}
-
 # Per-game stats we average for every role. total_tds = rushing + receiving TDs.
 STAT_COLUMNS = [
-    "fantasy_points", "targets", "receptions", "receiving_yards", "carries",
+    "targets", "receptions", "receiving_yards", "carries",
     "rushing_yards", "total_tds", "attempts", "passing_yards", "passing_tds",
 ]
 
@@ -51,24 +28,20 @@ STAT_COLUMNS = [
 TEAM_STAT_COLUMNS = ["rush_yards", "pass_yards", "points"]
 
 SMALL_SAMPLE_GAMES = 3
+LAST_GAMES = 5  # defense "last 5 games played" table
 
 
-# ---------- scoring + cleaning ----------
+# ---------- cleaning ----------
 
-def add_fantasy_points(player_stats, scoring=PPR):
-    """Add a `fantasy_points` column using the scoring dict. Nulls count as 0."""
-    points = pl.lit(0.0)
-    for column, value in scoring.items():
-        points = points + pl.col(column).fill_null(0) * value
-    return player_stats.with_columns(points.alias("fantasy_points"))
+def clean_player_stats(player_stats):
+    """REG season, no null player_id (team penalty rows), total_tds added.
 
-
-def clean_player_stats(player_stats, scoring=PPR):
-    """REG season, no null player_id (team penalty rows), fantasy points + total_tds added."""
+    nflverse's own points columns are dropped: this project uses real stats only.
+    """
     df = player_stats.filter(
         pl.col("season_type") == "REG", pl.col("player_id").is_not_null()
     )
-    df = add_fantasy_points(df, scoring)
+    df = df.drop(cs.starts_with("fantasy"))
     total_tds = pl.col("rushing_tds").fill_null(0) + pl.col("receiving_tds").fill_null(0)
     return df.with_columns(total_tds.alias("total_tds"))
 
@@ -158,6 +131,42 @@ def league_avg_by_role(role_stats, through_week):
     ).sort("role")
 
 
+# ---------- last games played (one defense) ----------
+
+def last_games_by_role(role_stats, defense_team, through_week, games=LAST_GAMES):
+    """Who held each role against `defense_team` in its last `games` games played
+    (weeks <= through_week; a bye has no rows, so it is skipped), and his stat line.
+
+    One row per (game, role), newest game first. Uses weekly roles only.
+    """
+    faced = role_stats.filter(pl.col("opponent") == defense_team, pl.col("week") <= through_week)
+    weeks = faced["week"].unique().sort(descending=True).head(games).to_list()
+    rows = faced.filter(pl.col("week").is_in(weeks))
+    return rows.select(
+        pl.lit(defense_team).alias("defense"), "week", pl.col("team").alias("offense"),
+        "role", "player_id", "player_name", *STAT_COLUMNS,
+    ).sort(["week", "role"], descending=[True, False])
+
+
+def last_games_summary(last_games, league):
+    """Per (role, stat): games, avg over those games, league avg, % vs league, small_sample
+    (fewer than SMALL_SAMPLE_GAMES games held).
+
+    `league` = league_avg_by_role output for the same through_week (full season to date).
+    """
+    avgs = last_games.group_by("role").agg(pl.len().alias("games"), pl.col(STAT_COLUMNS).mean())
+    long = avgs.unpivot(index=["role", "games"], on=STAT_COLUMNS,
+                        variable_name="stat", value_name="avg")
+    league_long = league.unpivot(index="role", on=STAT_COLUMNS,
+                                 variable_name="stat", value_name="league_avg")
+    joined = long.join(league_long, on=["role", "stat"], how="left")
+    vs_league = pl.when(pl.col("league_avg") != 0).then(
+        pl.col("avg") / pl.col("league_avg") - 1).otherwise(None)
+    small = pl.col("games") < SMALL_SAMPLE_GAMES
+    return joined.with_columns(vs_league.alias("vs_league"), small.alias("small_sample")).sort(
+        "role", "stat")
+
+
 # ---------- team level ----------
 
 def team_game_stats(clean_stats, schedules):
@@ -207,19 +216,19 @@ def league_team_avg(team_games, through_week):
 
 # ---------- wrappers that use the cached data ----------
 
-def load_inputs(season=None, scoring=PPR):
+def load_inputs(season=None):
     """Return (schedules, clean player stats, role game stats, team game stats)."""
     schedules = ingest.load_schedules(season)
-    clean = clean_player_stats(ingest.load_player_stats(season), scoring)
+    clean = clean_player_stats(ingest.load_player_stats(season))
     role_stats = all_role_game_stats(roles.build_weekly_roles(season), clean)
     team_games = team_game_stats(clean, schedules)
     return schedules, clean, role_stats, team_games
 
 
-def defense_report(season=None, through_week=None, scoring=PPR):
+def defense_report(season=None, through_week=None):
     """Allowed-by-role table for every defense through `through_week`
     (default = last completed week)."""
-    schedules, _, role_stats, _ = load_inputs(season, scoring)
+    schedules, _, role_stats, _ = load_inputs(season)
     if through_week is None:
         through_week = last_completed_week(schedules)
     return allowed_by_role(role_stats, through_week)
@@ -227,7 +236,8 @@ def defense_report(season=None, through_week=None, scoring=PPR):
 
 if __name__ == "__main__":
     table = defense_report()
-    cols = ["defense", "games", "fantasy_points", "fantasy_points_rank"]
+    cols = ["defense", "games", "rushing_yards", "rushing_yards_rank",
+            "receiving_yards", "receiving_yards_rank"]
     for role in ["RB1", "WR1"]:
         print(role)
-        print(table.filter(pl.col("role") == role).sort("fantasy_points_rank").select(cols))
+        print(table.filter(pl.col("role") == role).sort("rushing_yards_rank" if role == "RB1" else "receiving_yards_rank").select(cols))

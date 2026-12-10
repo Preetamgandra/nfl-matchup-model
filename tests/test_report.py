@@ -118,9 +118,9 @@ def test_matchup_notes_thresholds():
     assert notes[1].startswith("Unfavorable: KC WR1 p_WR1")
 
 
-def test_matchup_notes_ignore_fantasy_rows():
-    fantasy = dict(edge_row("RB1", 20.0), stat="fantasy_points")
-    assert report.matchup_notes(pl.DataFrame([fantasy])) == []
+def test_matchup_notes_ignore_non_main_stat_rows():
+    targets = dict(edge_row("RB1", 20.0), stat="targets")
+    assert report.matchup_notes(pl.DataFrame([targets])) == []
 
 
 def test_matchup_note_says_avg_covers_all_roles():
@@ -204,11 +204,11 @@ def test_small_sample_markers():
         edge_row("RB1", 12.0, player_games=2, games_in_role=2, def_games=6),
         edge_row("RB2", 12.0, player_games=6, games_in_role=6, def_games=2),
     ])
-    shown = report.format_role_table(table, "ppr")
+    shown = report.format_role_table(table)
     assert shown["G (in role)"].to_list() == ["2 (2 as RB1)*", "6 (6 as RB2)"]
     assert shown["Opp allows"].to_list() == ["12.0", "12.0*"]
 
-    shown = report.format_splits_table(toy_splits([("a", 2, 10, 12.0, 10.0)]), "ppr")
+    shown = report.format_splits_table(toy_splits([("a", 2, 10, 12.0, 10.0)]))
     assert shown["Prime G"][0] == "2*"
     assert shown["Normal G"][0] == "10"
 
@@ -219,9 +219,9 @@ def test_toy_report_has_every_section():
     from test_defense import toy_roles, toy_stats
 
     stats = toy_stats([
-        ("g1", 1, "KC", "BUF", "a", {"fantasy_points": 10, "receptions": 2}),
-        ("g2", 2, "KC", "NE", "a", {"fantasy_points": 20, "receptions": 4}),
-        ("g1", 1, "BUF", "KC", "q", {"fantasy_points": 15, "attempts": 30}),
+        ("g1", 1, "KC", "BUF", "a", {"receiving_yards": 10, "receptions": 2}),
+        ("g2", 2, "KC", "NE", "a", {"receiving_yards": 20, "receptions": 4}),
+        ("g1", 1, "BUF", "KC", "q", {"receiving_yards": 15, "attempts": 30}),
     ])
     weekly = toy_roles([("g1", 1, "KC", "BUF", "WR1", "a"), ("g2", 2, "KC", "NE", "WR1", "a")])
     role_stats = defense.all_role_game_stats(weekly, stats)
@@ -241,35 +241,32 @@ def test_toy_report_has_every_section():
     for section in ["# KC @ DEN — 2026 Week 3", "Kickoff: Sun Sep 20, 8:20 PM ET — regular slot",
                     "Weather: Outdoors", "## Team offense", "## WR", "## Primetime splits",
                     "## Notes", "## Footnotes", "Injuries are not checked",  # no injury_data passed
-                    "1 = fewest allowed", "Pass yards are gross", "D/ST"]:
+                    "1 = fewest allowed", "Pass yards are gross", "D/ST",
+                    "## KC defense: last 1 games played (weeks 1) — what DEN faces"]:
         assert section in text, section
+    # DEN's defense has no games yet, so it has no last-5 section.
+    assert data.defense_last5["DEN"]["games"].height == 0
     assert data.through_week == 2
 
 
 # ---------- real cache (no network) ----------
 
-def test_real_scoring_switch_changes_fantasy_points():
-    ppr = report.build_report("2026_13_HOU_PIT", "ppr", get=fake_get)
-    standard = report.build_report("2026_13_HOU_PIT", "standard", get=fake_get)
-
-    def wr1(data, stat):
-        table = data.positions["WR"]
-        return table.filter(pl.col("role") == "WR1", pl.col("team") == "HOU",
-                            pl.col("stat") == stat)["player_avg"][0]
-
-    receptions = wr1(ppr, "receptions")
-    assert receptions > 0
-    # PPR - standard = 1 point per catch
-    assert wr1(ppr, "fantasy_points") - wr1(standard, "fantasy_points") == pytest.approx(receptions)
-    assert "fantasy pts (PPR)" in report.render_text(ppr)
-    assert "fantasy pts (Standard)" in report.render_text(standard)
+def upcoming_game_id():
+    """First unplayed REG game of the current season (skip the test if the season is over)."""
+    schedules = ingest.load_schedules()
+    upcoming = schedules.filter(pl.col("game_type") == "REG", pl.col("home_score").is_null(),
+                                pl.col("week") > 1)
+    if upcoming.height == 0:
+        pytest.skip("no upcoming REG game")
+    return upcoming.sort("gameday", "gametime")["game_id"][0]
 
 
 def test_real_report_renders_all_positions():
-    data = report.build_report("2026_13_HOU_PIT", get=fake_get)
+    data = report.build_report(upcoming_game_id(), get=fake_get)
     text = report.render_text(data)
-    for section in ["## Team offense", "## QB", "## RB", "## WR", "## TE",
-                    "## Primetime splits — this game is SNF (primetime)", "## Notes", "## Footnotes"]:
+    for section in ["## Team offense", "## QB", "## RB", "## WR", "## TE", "## Primetime splits",
+                    "## Grades", "defense: last 5 games played", "### vs RB", "## Notes",
+                    "## Footnotes"]:
         assert section in text, section
     assert "Forecast: 40F, wind 5 mph, 10% precip chance." in text
     # RBs show both rushing and receiving work
@@ -356,12 +353,29 @@ def test_header_carries_weather_numbers_and_slot_code():
     assert header["slot_code"] == "SNF" and header["slot"] == "SNF (primetime)"
 
 
-def test_real_report_has_typical_miss_when_backtest_saved():
-    data = report.build_report("2026_13_HOU_PIT", get=fake_get)
+def test_real_report_projects_every_stat_with_typical_miss():
+    data = report.build_report(upcoming_game_id(), get=fake_get)
     assert data.header["temp_f"] == 40 and data.header["wind_mph"] == 5
     assert data.header["precip_pct"] == 10
-    if report.backtest.load_results(2026, "ppr") is not None:
-        assert data.typical_miss is not None and data.typical_miss > 0
+    rows = pl.concat(data.positions.values())
+    main = rows.filter(pl.col("if_sits").is_null())
+    assert main["projection"].null_count() == 0
+    assert set(main["method"]) <= {"formula", "season_avg"}
+    if report.backtest.load_results() is not None:
+        assert main["typical_miss"].null_count() == 0 and (main["typical_miss"] > 0).all()
+    # Grades: every main holder of both teams, ranked by expected output.
+    assert data.grades.height == main.select("team", "role").unique().height
+    assert data.grades["expected_pct"].to_list() == sorted(data.grades["expected_pct"], reverse=True)
+    # The game's projections inside the week's grading pool equal its own table's.
+    table_main = main.filter(pl.col("stat") == report.main_stat_expr()).select(
+        "team", "role", pl.col("projection").alias("table_projection"))
+    joined = data.grades.join(table_main, on=["team", "role"])
+    assert joined.height == data.grades.height
+    assert joined["projection"].to_list() == pytest.approx(joined["table_projection"].to_list())
+    # Season-avg main stats carry no beats-normal grade; small-sample flag is present.
+    no_formula = data.grades.filter(pl.col("method") == "season_avg")
+    assert no_formula["normal_grade"].null_count() == no_formula.height
+    assert "small_sample" in data.grades.columns
 
 
 # ---------- results (final games) ----------
@@ -377,27 +391,28 @@ def test_game_results_actual_vs_avg_and_projection():
     rows = pl.DataFrame([
         {**matchups.matchup_row("KC", "LA", "WR1", "A", 5, stat, player_avg=avg, league_avg=1,
                                 def_games=5, def_allowed=1, def_rank=1, player_id="a"),
-         "projection": 12.0}
-        for stat, avg in [("receiving_yards", 50.0), ("fantasy_points", 10.0)]
+         "projection": proj}
+        for stat, avg, proj in [("receiving_yards", 50.0, 60.0), ("receptions", 4.0, 5.0)]
     ] + [
-        {**matchups.matchup_row("KC", "LA", "WR2", "B", 5, "fantasy_points", player_avg=8.0,
+        {**matchups.matchup_row("KC", "LA", "WR2", "B", 5, "receiving_yards", player_avg=30.0,
                                 league_avg=1, def_games=5, def_allowed=1, def_rank=1,
-                                player_id="b"), "projection": 8.0},
+                                player_id="b"), "projection": 30.0},
     ])
     clean = pl.DataFrame({"game_id": ["g", "other"], "player_id": ["a", "b"],
                           **{stat: [0.0, 5.0] for stat in defense.STAT_COLUMNS}})
     clean = clean.with_columns(pl.Series("receiving_yards", [75.0, 5.0]),
-                               pl.Series("fantasy_points", [15.0, 5.0]))
+                               pl.Series("receptions", [6.0, 1.0]))
     out = report.game_results(rows, clean, "g")
-    yards = out.filter(pl.col("stat") == "receiving_yards").row(0, named=True)
+    a_rows = out.filter(pl.col("player_id") == "a")
+    yards = a_rows.filter(pl.col("stat") == "receiving_yards").row(0, named=True)
     assert yards["actual"] == 75.0 and yards["diff_pct"] == pytest.approx(0.5)
-    assert yards["projection"] is None  # projection only on the fantasy row
-    a_fpts = out.filter(pl.col("player_id") == "a", pl.col("stat") == "fantasy_points").row(0, named=True)
-    assert a_fpts["proj_miss"] == pytest.approx(3.0)
-    b_fpts = out.filter(pl.col("player_id") == "b").row(0, named=True)
-    assert b_fpts["actual"] is None  # no stat line in game "g" (his row is another game)
+    assert yards["proj_miss"] == pytest.approx(15.0)  # every stat has a projection now
+    catches = a_rows.filter(pl.col("stat") == "receptions").row(0, named=True)
+    assert catches["proj_miss"] == pytest.approx(1.0)
+    b_row = out.filter(pl.col("player_id") == "b").row(0, named=True)
+    assert b_row["actual"] is None  # no stat line in game "g" (his row is another game)
     summary = report.results_summary(out)
-    assert "missed by 3.0" in summary and "1 players" in summary and "1 with no stats" in summary
+    assert "rec yds 15.0 (1 players)" in summary and "1 with no stats" in summary
 
 
 def test_real_final_game_has_results():
@@ -420,7 +435,7 @@ def test_scheme_section_text():
     split = pl.DataFrame({"coverage": ["COVER_3"], "games": [5], "targets": [9], "ypt": [9.0],
                           "td_rate": [0.1], "shown_ypt": [8.2], "shown_td_rate": [0.05],
                           "status": ["VALID"]})
-    data = report.Report(header={}, scoring="ppr", through_week=2)
+    data = report.Report(header={}, through_week=2)
     data.scheme = {"defenses": {"KC": {**profile, "team": "KC", "flags": []}, "DEN": profile},
                    "edges": edges, "splits": {"a": split, "b": split}}
     text = "\n".join(report.scheme_lines(data))
@@ -428,7 +443,7 @@ def test_scheme_section_text():
                  "[NEW DEF COACH]", "COVER_3 60%, COVER_1 40%", "blitz 25%, sacks + QB hits 10%",
                  "+10%", "LIMITED DATA", "Covers % of mix"]:
         assert part in text, part
-    assert report.scheme_lines(report.Report(header={}, scoring="ppr", through_week=2)) == []
+    assert report.scheme_lines(report.Report(header={}, through_week=2)) == []
 
 
 def test_scheme_footnotes_shared_and_mix_helpers():
@@ -498,7 +513,7 @@ def test_scheme_section_rush_before_receiving():
     cov = pl.DataFrame({"coverage": ["COVER_3"], "games": [1], "targets": [3], "ypt": [5.0],
                         "td_rate": [0.0], "shown_ypt": [6.0], "shown_td_rate": [0.03],
                         "status": ["FILLED – 1 games"]})
-    data = report.Report(header={}, scoring="ppr", through_week=5)
+    data = report.Report(header={}, through_week=5)
     data.scheme = {"defenses": {"KC": {**profile, "team": "KC"}, "DEN": profile}, "edges": edges,
                    "splits": {"r": cov}, "rush_edges": rush, "rush_splits": {"r": split, "s": split}}
     text = "\n".join(report.scheme_lines(data))
@@ -508,3 +523,30 @@ def test_scheme_section_rush_before_receiving():
     avg = report.rush_edge_avg_row(rush)
     assert avg["players"] == 1 and abs(avg["edge"] - 0.05) < 1e-9
     assert report.rush_edge_avg_row(rush.filter(pl.col("edge").is_null())) is None
+
+
+# ---------- grades + defense last 5 (display) ----------
+
+def test_format_grades_table():
+    graded = pl.DataFrame({
+        "team": ["KC"], "role": ["WR1"], "player_name": ["A"], "stat": ["receiving_yards"],
+        "projection": [80.0], "player_avg": [64.0], "normal_ratio": [1.25],
+        "expected_grade": ["A+"], "expected_pct": [96.9], "normal_grade": [None],
+        "normal_pct": [None],
+    })
+    row = report.format_grades_table(graded).row(0, named=True)
+    assert row["#"] == "1" and row["Stat"] == "rec yds" and row["Proj vs avg"] == "+25%"
+    assert row["Expected (in role)"] == "A+ (97)" and row["Beats his normal"] == "n/a"
+
+
+def test_last5_table_rows_and_summary():
+    from test_defense import last5_league
+
+    role_stats = last5_league()
+    info = report.defense_last5(role_stats, ["KC", "DEN"], through_week=7)["DEN"]
+    assert info["offense"] == "KC"
+    table = report.format_last5_table(info, "WR")
+    assert table["Wk"].to_list()[:5] == ["7", "6", "5", "4", "2"]
+    assert table["Player"].to_list()[5:] == ["5-game avg", "League avg", "vs league"]
+    assert table["rec yds"].to_list()[5] == "48.0"
+    assert report.format_last5_table(info, "QB").height == 0  # no QB1 rows in this toy data

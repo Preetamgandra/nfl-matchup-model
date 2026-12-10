@@ -50,13 +50,13 @@ def test_primetime_rule(row, expected):
 # ---------- splits ----------
 
 def toy_stats(rows):
-    """rows = (season, week, game_id, player_id, fantasy_points). Other stats = 0."""
+    """rows = (season, week, game_id, player_id, receiving_yards). Other stats = 0."""
     df = pl.DataFrame(
-        rows, schema=["season", "week", "game_id", "player_id", "fantasy_points"], orient="row"
+        rows, schema=["season", "week", "game_id", "player_id", "receiving_yards"], orient="row"
     )
-    zeros = [pl.lit(0.0).alias(s) for s in defense.STAT_COLUMNS if s != "fantasy_points"]
+    zeros = [pl.lit(0.0).alias(s) for s in defense.STAT_COLUMNS if s != "receiving_yards"]
     return df.with_columns(
-        pl.col("fantasy_points").cast(pl.Float64),
+        pl.col("receiving_yards").cast(pl.Float64),
         pl.col("player_id").alias("player_display_name"),
         pl.lit("WR").alias("position"),
         pl.lit("KC").alias("team"),
@@ -80,15 +80,15 @@ def test_splits_math_counts_and_small_sample():
     splits = primetime.player_splits(stats, flagged)
     a = splits.filter(pl.col("player_id") == "a").row(0, named=True)
     assert (a["games_prime"], a["games_normal"]) == (2, 3)
-    assert a["fantasy_points_prime"] == pytest.approx(15)
-    assert a["fantasy_points_normal"] == pytest.approx(10)
-    assert a["fantasy_points_diff"] == pytest.approx(0.5)
+    assert a["receiving_yards_prime"] == pytest.approx(15)
+    assert a["receiving_yards_normal"] == pytest.approx(10)
+    assert a["receiving_yards_diff"] == pytest.approx(0.5)
     assert a["small_sample"]  # only 2 primetime games
 
     b = splits.filter(pl.col("player_id") == "b").row(0, named=True)
     assert (b["games_prime"], b["games_normal"]) == (3, 3)
     assert not b["small_sample"]
-    assert b["fantasy_points_diff"] is None  # normal avg is 0 -> no % diff
+    assert b["receiving_yards_diff"] is None  # normal avg is 0 -> no % diff
 
 
 def test_splits_player_with_no_primetime_games():
@@ -96,7 +96,7 @@ def test_splits_player_with_no_primetime_games():
     splits = primetime.player_splits(stats, toy_flagged([], [f"n{w}" for w in range(1, 5)]))
     c = splits.row(0, named=True)
     assert (c["games_prime"], c["games_normal"]) == (0, 4)
-    assert c["fantasy_points_prime"] is None
+    assert c["receiving_yards_prime"] is None
     assert c["small_sample"]
 
 
@@ -112,7 +112,7 @@ def test_season_to_date_blocks_future_weeks():
     splits = primetime.player_splits(kept, toy_flagged(["future", "now"], ["old"]))
     a = splits.row(0, named=True)
     assert a["games_prime"] == 1
-    assert a["fantasy_points_prime"] == pytest.approx(10)
+    assert a["receiving_yards_prime"] == pytest.approx(10)
 
 
 def test_splits_for_players():

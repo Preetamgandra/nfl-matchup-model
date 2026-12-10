@@ -39,7 +39,7 @@ notebooks/         # scratch exploration only, never imported
 
 ## Key data sources (nflreadpy)
 - `load_schedules()` — games, kickoff time, weekday, home/away, roof, temp, wind, stadium
-- `load_player_stats()` — weekly player stats (rush/rec/pass, targets, fantasy pts)
+- `load_player_stats()` — weekly player stats (rush/rec/pass, targets)
 - `load_snap_counts()` — offensive snap % (used for role ranking)
 - `load_depth_charts()` — depth chart order (backup for role ranking)
 - `load_rosters_weekly()` — player positions/teams by week
@@ -74,7 +74,15 @@ notebooks/         # scratch exploration only, never imported
   Exclude international/holiday early games unless they meet the time rule.
 - **Weather flags**: wind ≥ 15 mph, temp ≤ 32°F, precip ≥ 50% chance → note it.
   Dome/closed roof → "indoors, no weather impact."
-- Default fantasy scoring: PPR. Make scoring configurable.
+- **No fantasy points anywhere** (code, report, app). Real stats only. Never add fantasy_points,
+  PPR or scoring options back (decided 2026-12-10).
+- **Projections**: one per real stat in the role's stat list (formula in `projection.py`,
+  walk-forward backtested vs the plain season avg; a stat keeps the plain avg if the formula loses).
+- **Grades (A+ to F)**, on the role's main yards stat (QB pass, RB rush, WR/TE rec yds), percentile
+  bands among all projected holders that week: A+ top 5%, A next 10%, B 20%, C 30%, D 20%, F last 15%.
+  - Expected output = projected yds percentile within his role.
+  - Beats his normal = projected yds / his season avg, percentile across all holders.
+- Blowouts / halftime margin are NOT used (user decision). Vegas total + spread are allowed pre-game inputs.
 
 ## Rules for agents
 - Small, testable functions. Every transform in `src/` gets at least one pytest test.
