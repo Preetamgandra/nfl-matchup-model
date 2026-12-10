@@ -20,7 +20,8 @@ import nflreadpy
 import polars as pl
 import requests
 
-from nflmodel import backtest, defense, ingest, injuries, matchups, primetime, projection, weather
+from nflmodel import (backtest, defense, ingest, injuries, matchups, primetime, projection, scheme,
+                      weather)
 
 SCORING = {"ppr": defense.PPR, "half": defense.HALF_PPR, "standard": defense.STANDARD}
 SCORING_LABEL = {"ppr": "PPR", "half": "Half-PPR", "standard": "Standard"}
@@ -92,6 +93,10 @@ class Report:
     footnotes: list = field(default_factory=list)
     # Backtest mean absolute error of Proj pts before this week (None = no backtest).
     typical_miss: float | None = None
+    # Final games only: each projected holder's actual stats vs his pre-game avg/projection.
+    results: pl.DataFrame = field(default_factory=pl.DataFrame)
+    # Scheme (coverage) section: scheme.game_scheme output, or {} when not built.
+    scheme: dict = field(default_factory=dict)
 
 
 # ---------- game lookup ----------
@@ -152,7 +157,25 @@ def build_header(game, weather_info):
         "precip_pct": weather_info.get("precip_pct"),
         "roof": weather_info.get("roof"),
         "weather_source": weather_info.get("source"),
+        # Final score (None until the game is over).
+        "away_score": game.get("away_score"),
+        "home_score": game.get("home_score"),
     }
+
+
+def score_text(header):
+    """"Final: KC 17 – LA 10 (KC won)", "... (tie)", or None before the game ends."""
+    away_score, home_score = header["away_score"], header["home_score"]
+    if away_score is None or home_score is None:
+        return None
+    away, home = header["game_id"].split("_")[2:4]
+    if away_score > home_score:
+        result = f"{away} won"
+    elif home_score > away_score:
+        result = f"{home} won"
+    else:
+        result = "tie"
+    return f"Final: {away} {away_score} – {home} {home_score} ({result})"
 
 
 # ---------- tables (raw numbers) ----------
@@ -336,6 +359,52 @@ def build_footnotes(through_week, season, injury_line=None):
     ]
 
 
+# ---------- results (final games) ----------
+
+def game_results(main_rows, clean, game_id):
+    """Actual stats in `game_id` for every projected holder (no 'if he sits' rows), next to
+    his pre-game avg and (fantasy pts only) the projection.
+
+    `actual` is null when he has no stats row for the game (didn't play / no stats).
+    `diff` = actual - pre-game avg; `diff_pct` = diff / avg (null for TDs and 0 avgs);
+    `proj_miss` = actual - projection.
+    """
+    actual = clean.filter(pl.col("game_id") == game_id).select(
+        "player_id", *defense.STAT_COLUMNS).unpivot(
+        index="player_id", variable_name="stat", value_name="actual")
+    actual = actual.with_columns(pl.col("actual").cast(pl.Float64))
+    rows = main_rows.filter(pl.col("role") != "TEAM")
+    if "projection" not in rows.columns:
+        rows = rows.with_columns(pl.lit(None, dtype=pl.Float64).alias("projection"))
+    out = rows.select("team", "role", "player", "player_id", "stat", "player_avg", "projection")
+    out = out.join(actual, on=["player_id", "stat"], how="left", maintain_order="left")
+    is_fantasy = pl.col("stat") == "fantasy_points"
+    return out.with_columns(
+        pl.when(is_fantasy).then(pl.col("projection")).otherwise(None).alias("projection"),
+        (pl.col("actual") - pl.col("player_avg")).alias("diff"),
+        # TDs: % is noise (0 TDs vs 0.5 avg = -100%), so only the plain diff.
+        pl.when((pl.col("player_avg") > 0) & ~pl.col("stat").is_in(["passing_tds", "total_tds"]))
+        .then((pl.col("actual") - pl.col("player_avg")) / pl.col("player_avg"))
+        .otherwise(None).alias("diff_pct"),
+        pl.when(is_fantasy).then(pl.col("actual") - pl.col("projection"))
+        .otherwise(None).alias("proj_miss"),
+    )
+
+
+def results_summary(results):
+    """'Projections missed by 4.8 fantasy pts on average (13 players, 1 with no stats).'"""
+    fantasy = results.filter(pl.col("stat") == "fantasy_points")
+    if fantasy.height == 0:
+        return None
+    scored = fantasy.filter(pl.col("proj_miss").is_not_null())
+    no_stats = fantasy.filter(pl.col("actual").is_null()).height
+    text = (f"Projected fantasy pts missed by {scored['proj_miss'].abs().mean():.1f} on average "
+            f"({scored.height} players") if scored.height else "No projected player has stats yet ("
+    if no_stats:
+        text += f", {no_stats} with no stats for this game: didn't play or no touches"
+    return text + ")."
+
+
 # ---------- builder ----------
 
 def add_projections(matchup, game, holders, backups, weather_info, history):
@@ -354,7 +423,7 @@ def add_projections(matchup, game, holders, backups, weather_info, history):
 
 
 def build_report_data(game, clean, role_stats, team_games, splits, weather_info, scoring="ppr",
-                      injury_data=None, projection_data=None):
+                      injury_data=None, projection_data=None, scheme_data=None):
     """Pure builder: every input already loaded. `game` = flag_primetime schedules row.
 
     Matchup tables are cut at the game's week - 1 here; `splits` must already be
@@ -363,6 +432,7 @@ def build_report_data(game, clean, role_stats, team_games, splits, weather_info,
     None (= no injury check). Only rows for the game's own week are used.
     `projection_data`: {"history": projection.load_history(), "backtest": saved
     backtest results or None}, or None (= no projections).
+    `scheme_data`: scheme.load_scheme_data(season) or None (= no scheme section).
     """
     through_week = game["week"] - 1
     header = build_header(game, weather_info)
@@ -396,8 +466,12 @@ def build_report_data(game, clean, role_stats, team_games, splits, weather_info,
     report.team_table = team_table(matchup, team_games, through_week)
     report.positions = position_tables(matchup)
     report.splits = holder_splits(holders, splits)
+    if scheme_data is not None:
+        report.scheme = scheme.game_scheme(game, holders, scheme_data)
     # "if he sits" rows are alternatives, not extra matchups: keep them out of edge notes.
     main_rows = matchup.filter(pl.col("if_sits").is_null())
+    if game.get("home_score") is not None:
+        report.results = game_results(main_rows, clean, game["game_id"])
     report.notes = injury_notes + build_notes(main_rows, report.splits, weather_info,
                                               game["is_primetime"])
     # For a game weeks ahead, only weeks already played have data.
@@ -436,8 +510,11 @@ def build_report(game_id, scoring="ppr", now=None, get=None):
         "history": projection.load_history(season, SCORING[scoring]),
         "backtest": backtest.load_results(season, scoring),
     }
+    scheme_data = None
+    if season > scheme.PAST_SEASONS[-1]:  # coverage history must end before this season
+        scheme_data = scheme.load_scheme_data(season)
     return build_report_data(game, clean, role_stats, team_games, splits, weather_info, scoring,
-                             injury_data, projection_data)
+                             injury_data, projection_data, scheme_data)
 
 
 # ---------- display tables (strings; shared by text + Streamlit) ----------
@@ -568,6 +645,255 @@ def format_splits_table(splits, scoring):
     return pl.DataFrame(rows)
 
 
+def format_results_table(results):
+    """Results rows as strings: actual vs pre-game avg (and projection for fantasy pts)."""
+    rows = []
+    last = None
+    for row in results.iter_rows(named=True):
+        key = (row["team"], row["role"])
+        first = key != last
+        last = key
+        actual = "no stats" if row["actual"] is None else _fmt(row["actual"])
+        rows.append({
+            "Team": row["team"] if first else "",
+            "Role": row["role"] if first else "",
+            "Player": row["player"] if first else "",
+            "Stat": STAT_LABELS.get(row["stat"], row["stat"]),
+            "Pre-game avg": _fmt(row["player_avg"]),
+            "Proj": _fmt(row["projection"]) if row["projection"] is not None else "",
+            "Actual": actual,
+            "vs avg": "" if row["actual"] is None else (
+                _pct(row["diff_pct"]) if row["diff_pct"] is not None else f"{row['diff']:+.1f}"),
+        })
+    return pl.DataFrame(rows)
+
+
+def format_mix(mix, top=6):
+    """"COVER_3 28%, COVER_2 23%, ..." (top labels only)."""
+    return ", ".join(f"{row['coverage']} {row['share'] * 100:.0f}%"
+                     for row in mix.head(top).iter_rows(named=True))
+
+
+def mix_rows(mix, top=6):
+    """[(coverage, share), ...] for the top labels by share, plus ("Other", rest) if any."""
+    mix = mix.sort("share", descending=True)
+    rows = [(row["coverage"], row["share"]) for row in mix.head(top).iter_rows(named=True)]
+    if mix.height > top:
+        rows.append(("Other", mix["share"].tail(mix.height - top).sum()))
+    return rows
+
+
+def unsplit_share(mix):
+    """Share of a mix in labels left out of player splits (COMBO / BLOWN / COVER_9)."""
+    return mix.filter(pl.col("coverage").is_in(scheme.EXCLUDED_FROM_SPLITS))["share"].sum()
+
+
+def coverage_avg_row(splits, count="targets", ypt="ypt", league="league_ypt"):
+    """Average row for a player's coverage table: G and Tgts = mean per coverage;
+    Yds/tgt, TD rate and Role lg yds/tgt = per target (weighted by his targets), so a
+    17-target coverage doesn't count as much as a 165-target one. For box splits pass
+    count="carries", ypt="ypc", league="league_ypc" (keys follow the names passed)."""
+    total = splits[count].sum()
+    if not total:
+        return None
+    weighted = splits.select(
+        (pl.col(ypt).fill_null(0) * pl.col(count)).sum().alias("yards"),
+        (pl.col("td_rate").fill_null(0) * pl.col(count)).sum().alias("tds"),
+        (pl.col(league) * pl.col(count)).sum().alias("league_yards"),
+    ).row(0, named=True)
+    return {"games": splits["games"].mean(), count: total / splits.height,
+            ypt: weighted["yards"] / total, "td_rate": weighted["tds"] / total,
+            league: weighted["league_yards"] / total}
+
+
+def scheme_edge_avg_row(edges):
+    """Average row for a scheme edge table: plain mean per player, over players with an
+    edge only (ROOKIE / LIMITED DATA rows have none). None when no player has one."""
+    with_edge = edges.filter(pl.col("edge").is_not_null())
+    if not with_edge.height:
+        return None
+    means = with_edge.select(pl.col("edge", "player_ypt", "league_ypt", "mix_covered").mean())
+    return {**means.row(0, named=True), "players": with_edge.height}
+
+
+def rush_edge_avg_row(edges):
+    """Average row for the RB rush edge table: plain mean per player, over players with
+    an edge only. None when no player has one."""
+    with_edge = edges.filter(pl.col("edge").is_not_null())
+    if not with_edge.height:
+        return None
+    means = with_edge.select(pl.col("edge", "player_ypc", "league_ypc", "mix_covered").mean())
+    return {**means.row(0, named=True), "players": with_edge.height}
+
+
+def box_mix_rows(mix):
+    """[(bucket, share), ...] in Light/Normal/Stacked order (0 for a missing bucket)."""
+    shares = dict(zip(mix["box"], mix["share"]))
+    return [(box, shares.get(box, 0)) for box in scheme.BOX_BUCKETS]
+
+
+def format_box_mix(mix):
+    """"Light 46%, Normal 47%, Stacked 7%" in bucket order."""
+    return ", ".join(f"{box} {share * 100:.0f}%" for box, share in box_mix_rows(mix))
+
+
+def defense_profile_lines(profile, opponent):
+    """Text lines for one defense's scheme profile."""
+    flags = f" [{', '.join(profile['flags'])}]" if profile["flags"] else ""
+    lines = [
+        f"- **{profile['team']} defense** (vs {opponent}): play-caller {profile['caller']}{flags}",
+        f"  - Coverage mix (from {profile['source']}): {format_mix(profile['mix'])}",
+    ]
+    if profile["dropbacks"]:
+        lines.append(f"  - This season, weeks 1-{profile['through_week']} "
+                     f"({profile['dropbacks']} dropbacks): blitz {_pct_plain(profile['blitz_pct'])}, "
+                     f"sacks + QB hits {_pct_plain(profile['sacks_hits_pct'])}")
+    if profile.get("box_mix") is not None:
+        lines.append(f"  - Box mix vs runs (from {profile['box_source']}): "
+                     f"{format_box_mix(profile['box_mix'])}")
+    return lines
+
+
+def _pct_plain(value):
+    return "n/a" if value is None else f"{value * 100:.0f}%"
+
+
+def format_scheme_edges(edges):
+    rows = []
+    for row in edges.iter_rows(named=True):
+        rows.append({
+            "Team": row["team"],
+            "Role": row["role"],
+            "Player": row["player"],
+            "Scheme edge (yds/tgt)": row["label"] or _pct(row["edge"]),
+            "His yds/tgt vs mix": _fmt(row["player_ypt"]) if row["edge"] is not None else "",
+            "Role lg vs mix": _fmt(row["league_ypt"]) if row["edge"] is not None else "",
+            "Covers % of mix": _pct_plain(row["mix_covered"]) if row["edge"] is not None else "",
+            "Tgts 23-25": str(row["past_targets"]),
+        })
+    return pl.DataFrame(rows)
+
+
+def format_rush_edges(edges):
+    rows = []
+    for row in edges.iter_rows(named=True):
+        has_edge = row["edge"] is not None
+        rows.append({
+            "Team": row["team"],
+            "Role": row["role"],
+            "Player": row["player"],
+            "Rush edge (yds/carry)": row["label"] or _pct(row["edge"]),
+            "His yds/carry vs mix": _fmt(row["player_ypc"]) if has_edge else "",
+            "RB lg vs mix": _fmt(row["league_ypc"]) if has_edge else "",
+            "Covers % of mix": _pct_plain(row["mix_covered"]) if has_edge else "",
+            "Carries": str(row["carries"]),
+        })
+    return pl.DataFrame(rows)
+
+
+def format_rush_splits(edges, split_tables):
+    """One long table: every RB holder's box splits (VALID shrunk, FILLED = role avg)."""
+    rows = []
+    for edge in edges.iter_rows(named=True):
+        first = True
+        for row in split_tables[edge["player_id"]].iter_rows(named=True):
+            rows.append({
+                "Player": f"{edge['team']} {edge['role']} {edge['player']}" if first else "",
+                "Box": row["box"],
+                "G": str(row["games"]),
+                "Carries": str(row["carries"]),
+                "Yds/carry": _fmt(row["ypc"]),
+                "TD rate": _pct_plain(row["td_rate"]),
+                "Shown yds/carry": _fmt(row["shown_ypc"]),
+                "Shown TD rate": _pct_plain(row["shown_td_rate"]),
+                "Status": row["status"],
+            })
+            first = False
+    return pl.DataFrame(rows)
+
+
+def format_coverage_splits(edges, split_tables):
+    """One long table: every holder's coverage splits (VALID shrunk, FILLED = role avg)."""
+    rows = []
+    for edge in edges.iter_rows(named=True):
+        first = True
+        for row in split_tables[edge["player_id"]].iter_rows(named=True):
+            rows.append({
+                "Player": f"{edge['team']} {edge['role']} {edge['player']}" if first else "",
+                "Coverage": row["coverage"],
+                "G": str(row["games"]),
+                "Tgts": str(row["targets"]),
+                "Yds/tgt": _fmt(row["ypt"]),
+                "TD rate": _pct_plain(row["td_rate"]),
+                "Shown yds/tgt": _fmt(row["shown_ypt"]),
+                "Shown TD rate": _pct_plain(row["shown_td_rate"]),
+                "Status": row["status"],
+            })
+            first = False
+    return pl.DataFrame(rows)
+
+
+def scheme_footnotes():
+    """The scheme caveat lines (shared by the CLI text and the app)."""
+    return [
+        f"Coverage data: nflverse participation {scheme.PAST_SEASONS[0]}-"
+        f"{scheme.PAST_SEASONS[-1]} only (this season's is not released yet). Mix = the "
+        "play-caller's past defenses (every pass play incl. sacks), not this season's.",
+        f"Scheme edge = his yds/target vs the league avg for his role, both weighted by the "
+        f"defense's mix over his VALID coverages only (>= {scheme.MIN_GAMES} games with a "
+        f"target vs it; shrunk toward the league avg with k = {scheme.SHRINK_K} targets). "
+        "'Covers % of mix' = how much of the mix that is. FILLED = role avg, shown only, "
+        "never in the edge. ROOKIE / LIMITED DATA = no edge.",
+        "Blitz % = FTN charting (n_blitzers > 0 on dropbacks). 'Sacks + QB hits' = pbp; "
+        "it is not a full pressure rate (no hurries).",
+        "His splits pool all his 2023-2025 targets (any role, any team), compared with the "
+        "league avg for his current role. NEW DEF COACH = this week's caller differs from "
+        "the team's main 2025 caller (so a returning caller can still be flagged).",
+    ]
+
+
+def rush_footnotes():
+    """The RB rushing (box) caveat lines."""
+    return [
+        f"Box = FTN n_defense_box on designed runs (no scrambles / QB sneaks): Light <= "
+        f"{scheme.LIGHT_BOX_MAX}, Normal {scheme.LIGHT_BOX_MAX + 1}, Stacked >= "
+        f"{scheme.STACKED_BOX_MIN}. Stacked boxes are often short-yardage / goal line.",
+        f"Box mix = the defense's own run plays this season under this week's play-caller "
+        f"(weeks before this game) once he has >= {scheme.MIN_DEFENSE_GAMES} games; before "
+        f"that, his "
+        f"{scheme.PAST_SEASONS[0]}-{scheme.PAST_SEASONS[-1]} defenses; if he has none, the "
+        "team's previous-season mix.",
+        f"Rush edge = his yds/carry vs the league avg for RBs (RB1 + RB2 pooled), both weighted by the box "
+        f"mix over his VALID buckets only (>= {scheme.MIN_GAMES} games with a carry vs it; "
+        f"shrunk with k = {scheme.SHRINK_K} carries). Carries = {scheme.PAST_SEASONS[0]} "
+        "through last week, any role / team.",
+    ]
+
+
+def scheme_lines(report):
+    """'Scheme (coverage) matchups' text section; [] when the report has none."""
+    if not report.scheme:
+        return []
+    defenses = report.scheme["defenses"]
+    teams = list(defenses)
+    lines = ["", "## Scheme (coverage) matchups", ""]
+    for team in teams:
+        opponent = [other for other in teams if other != team][0]
+        lines += defense_profile_lines(defenses[team], opponent)
+    rush = report.scheme.get("rush_edges")
+    if rush is not None and rush.height:
+        lines += ["", "### RB rushing vs box", "", table_text(format_rush_edges(rush)), "",
+                  table_text(format_rush_splits(rush, report.scheme["rush_splits"])), ""]
+        lines += [f"- {line}" for line in rush_footnotes()]
+    edges = report.scheme["edges"]
+    if edges.height:
+        lines += ["", "### Receiving vs coverage", "", table_text(format_scheme_edges(edges)), "",
+                  "### Coverage splits (2023-2025)", "",
+                  table_text(format_coverage_splits(edges, report.scheme["splits"]))]
+    lines += [""] + [f"- {line}" for line in scheme_footnotes()]
+    return lines
+
+
 # ---------- text ----------
 
 def table_text(df):
@@ -588,9 +914,15 @@ def render_text(report):
         f"- Weather: {header['weather_note']}",
         f"- Scoring: {SCORING_LABEL[report.scoring]}",
     ]
+    final = score_text(header)
+    if final:
+        lines.append(f"- {final}")
     if report.message:
         lines += ["", report.message]
         return "\n".join(lines) + "\n"
+    if report.results.height:
+        lines += ["", "## Results vs model", "", results_summary(report.results) or "",
+                  "", table_text(format_results_table(report.results))]
 
     if report.injuries:
         lines += ["", "## Injuries", ""]
@@ -605,6 +937,8 @@ def render_text(report):
         if table.height == 0:
             continue
         lines += ["", f"## {group}", "", table_text(format_role_table(table, report.scoring))]
+
+    lines += scheme_lines(report)
 
     if header["is_primetime"]:
         title = f"## Primetime splits — this game is {header['slot']}"

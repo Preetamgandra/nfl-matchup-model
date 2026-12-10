@@ -34,6 +34,18 @@ Forecasts appear **only on the Game page**: a forecast on every card would cost 
 ```
 (▌▐ = 4px team-color edge accent.)
 
+**TD board** (below the cards, from `tds.week_td_board(season, week)`, cached): heading "TD board", two
+HTML tables (`table.tdboard`) side by side via `st.columns(2)`, stacked on phones.
+- **Top 10 TD scorers** (`scorers`): Player (linked to the player page with `game`; muted line
+  "TEAM · ROLE vs OPP"; Q pill, ⚑ for < 3 games, green pill "🎯 top TD role vs OPP" when `signal`, tooltip
+  "His role scores the most TDs against this defense.") | TD rate | TD games / G | Total TDs.
+- **Where defenses give up TDs** (top 10 of `defenses`): Defense (logo + abbr, ⚑ if < 3 games) | Role (bold) |
+  Scores in ("8 / 11 = 73%", muted "lg 47%") | TDs/game (muted league value under it) | Player facing them
+  (linked, Q pill, muted "TEAM · ROLE · TD rate x% in n g").
+- Captions: stats through week W-1, the 🎯 / ⚑ legend, then `footnote` (why QBs are left out).
+  Week 1 (no prior games) shows a caption instead.
+- Phones: no hidden columns; 0.8rem text and every cell may wrap.
+
 ## Page 2: Game page (top to bottom)
 1. **Header**: away and home logos, each with a team-color underline. Shows `header.title`, `header.kickoff`,
    a primetime badge (if `is_primetime`, shows `slot`), a **weather chip** and a scoring tag.
@@ -46,6 +58,16 @@ Forecasts appear **only on the Game page**: a forecast on every card would cost 
    source and "Projection change" (who replaced whom). It opens collapsed when a team has no rows. A
    data-warning `message` (e.g. "final report isn't out yet") shows as an amber banner that is **always
    visible**. Players removed as Out/Doubtful/IR/cut appear **only here**, never in the grid.
+1b. **Final games**: the score sits next to each logo in the title (loser dimmed), plus a
+   "Final: KC 17 – LA 10 (KC won)" line. **Results vs model** (`report.results`, tabs per team): each
+   projected holder's actual stats vs his pre-game avg (▲/▼ at ±15%; TDs as a plain difference), and
+   on the fantasy row the projection and actual − proj. Summary caption = `report.results_summary`.
+   Slate cards for final games: "Final · **KC 17** – LA 10" (winner bold), loser logo dimmed.
+2b. **Matchup heat map** (above the grid): one Altair heat map per position (QB, RB, WR, TE), rows =
+   each projected holder of both teams (no "if he sits" backups), columns = every stat for that position
+   (`components.HEAT_STATS`, short headers; fantasy last). Cell text = his per-game avg. Color = a
+   toggle: "Defense allows vs league" (`defense_vs_league`, default) or "Player avg vs league"
+   (`player_vs_league`), red → gray → green clamped at ±50%. Tooltip shows avg, opp allows, rank, lg avg.
 3. **Matchup grid**: tabs QB | RB | WR | TE (`report.positions`). Roles are QB1, RB1, RB2, WR1, WR2, WR3,
    TE1. **Real stats lead, not fantasy pts**: each player gets one row per `report.KEY_STATS` stat
    (QB pass yds, pass TDs, rush yds · RB rush yds, carries, rec, rec yds · WR/TE rec, rec yds, targets),
@@ -66,6 +88,48 @@ Forecasts appear **only on the Game page**: a forecast on every card would cost 
    Each has two groups ("BUF off vs KC def", "KC off vs BUF def"). Each group has an offense-avg bar in that
    team's color and a defense-allowed bar in neutral gray, with a dashed league-avg line. The off/def ranks
    are labels. Use Altair, which ships with Streamlit. Pass yds are labeled "gross".
+4b. **Scheme matchups (coverage + box)** (`report.scheme`, Phase 7). Sits **after Team vs team, before Primetime
+   splits**: the grid and team bars are this season's real numbers and lead; scheme is 2023–2025 context.
+   If `report.scheme` is `{}` (seasons ≤ 2025, or week-1 message) skip the section without a heading.
+   - **Context caption, directly under the heading, always visible**: "Context only. In the 2026 backtest
+     (weeks 4–12) neither the coverage edge nor the RB rush (box) edge predicted results, so they are not
+     used in projections or takeaways."
+     Scheme rows never feed `report.notes`, the heat map or the grid Edge column.
+   - **Defense profiles**: `st.columns(2)` (stacks on phones), one card per defense in
+     `report.scheme["defenses"]`, titled "{TEAM} defense vs {OPP} offense". Card lines:
+     1. "Play-caller: {caller}" + flag pills from `flags`: **NEW DEF COACH** (orange) and
+        **NEW COACH – NO HISTORY** (orange). Previous caller goes in the pill tooltip.
+     2. Muted "Mix from: {source}" (e.g. "Spagnuolo's defenses: KC 2023, KC 2024, KC 2025 (wk 1-8)",
+        from `coaches.history_text`). Show the string as-is, never rebuild it.
+     3. **Coverage mix**: HTML bar list (top 6 rows of `mix` by `share` + "Other X%" for the rest).
+        Row = `COVER_3 | ████░░ | 28%`; bar = neutral gray, width = share. Every % printed (no hover-only).
+        COMBO / BLOWN / COVER_9 stay in the mix (they are why "covers X% of mix" can be < 100%).
+     4. "This season, wks 1–{through_week} ({dropbacks} dropbacks): **Blitz** 31% · **Sacks + QB hits**
+        14%". Use `_pct_plain` (null → "n/a"). When `dropbacks` is 0, show "No dropbacks yet this season."
+        **The label is always "Sacks + QB hits", never "pressure"** (no hurries in the data); tooltip:
+        "Not a full pressure rate (no hurries)." No color: there is no league comparison (gap 9).
+     5. **Box mix vs runs** (`box_mix`): muted "Mix from: {box_source}", then the same bar list with
+        Light / Normal / Stacked in that order (`report.box_mix_rows`), every % printed.
+   - **RB rushing vs box table** (before each offense's coverage table; RBs are judged on rushing first):
+     `table.grid.scheme.rush`, heading "{logo} RB rushing vs KC box", rows from `rush_edges` (RB1/RB2).
+     Columns: `Player | Rush edge | His yds/carry | RB lg yds/carry | Covers`; sub line
+     "RB1 · 653 carries since 23". Same rules as the coverage table (muted edge, ROOKIE / LIMITED DATA pill,
+     Average row from `report.rush_edge_avg_row`, class `avg`). The coverage table heading reads
+     "{logo} receiving vs KC coverage".
+   - **Scheme edge table**: one HTML `table.grid.scheme` per offense (logo heading "BUF vs KC coverage"),
+     rows from `edges` (RB1, RB2, WR1, WR2, WR3, TE1 holders only; no QBs, no "if he sits" backups).
+     Columns: `Player | Scheme edge | His yds/tgt | Role lg yds/tgt | Covers`. Five columns on every width.
+     - Player cell: linked name (player page with `game`), then a muted second line "WR1 · 212 tgts 23–25"
+       (`role`, `past_targets`). Role and targets live here so nothing gets hidden on phones.
+     - Scheme edge: `_pct(edge)` with ▲/▼ at ±`EDGE_PCT`, **muted gray text, no green/red** (context, not
+       a verdict). His yds/tgt = `player_ypt`, Role lg = `league_ypt`, Covers = "covers 64% of mix"
+       (`mix_covered`). All one decimal / whole %.
+     - `label` set → Edge cell = gray pill **ROOKIE** or **LIMITED DATA**; the other three cells "—".
+       Never show an edge number for these rows.
+   - Under the tables, `st.expander("How the scheme edges work")` holds `report.scheme_footnotes()` plus
+     `report.rush_footnotes()`, the caveat lines `report.scheme_lines` prints (2023–2025 data only, VALID ≥ 4 games + k = 30 shrink, FILLED never
+     used, blitz/sacks + QB hits sources). Per-coverage splits are **not** repeated here: the player page
+     shows them (one click from the name).
 5. **Primetime splits (compact)** (`report.splits` via `format_splits_table`). The title follows the
    CLI: "this game is SNF" or "reference only". Each row reads `Player | Stat | Primetime (G) | Normal (G) |
    Diff` on the role's main stat (`report.MAIN_STAT`: QB pass yds, RB rush yds, WR/TE rec yds), with ⚑
@@ -93,6 +157,23 @@ Forecasts appear **only on the Game page**: a forecast on every card would cost 
 ├ Team vs team ─────────────────────────────────────────────────────────────────────┤
 │ Rush yds  BUF off ███████ 132 (#4) | KC def ██████ 118 (#21)  ┆ lg 115             │
 │ Pass yds  ...                         Points ...                                   │
+├ Scheme matchups (coverage + box) ─────────────────────────────────────────────────┤
+│ Context only. In the 2026 backtest the scheme edge did not predict results ...     │
+│ ┌ KC defense vs BUF receivers ────────┐ ┌ BUF defense vs KC receivers ──────────┐ │
+│ │ Play-caller: S.Spagnuolo            │ │ Play-caller: J.Doe [NEW DEF COACH]    │ │
+│ │ Mix from: Spagnuolo's defenses:     │ │ Mix from: Doe's defenses: PIT 2024 …  │ │
+│ │   KC 2023, KC 2024, KC 2025         │ │ COVER_3 ██████░░ 31%                  │ │
+│ │ COVER_1 ██████░░ 30%                │ │ ...                                   │ │
+│ │ COVER_3 ████░░░░ 22%  ... Other 9%  │ │                                       │ │
+│ │ Wks 1–12 (412 dropbacks):           │ │                                       │ │
+│ │ Blitz 34% · Sacks + QB hits 15%     │ │                                       │ │
+│ └─────────────────────────────────────┘ └───────────────────────────────────────┘ │
+│ BUF vs KC coverage                                                                 │
+│ Player                Scheme edge   His yds/tgt  Role lg yds/tgt  Covers           │
+│ K.Shakir              ≈ +6%         8.4          7.9              64% of mix       │
+│   WR1 · 212 tgts 23–25                                                              │
+│ R.Rookie  WR2         [ROOKIE]      —            —                —                │
+│ ▸ How the scheme edge works                                                        │
 ├ Primetime splits — this game is SNF ─────────────────────────────────────────────┤
 │ J.Allen QB1  Prime 24.1 (9) | Normal 21.0 (31) | +15%                              │
 ├ Takeaways ───────────────────────────────────────────────────────────────────────┤
@@ -106,6 +187,38 @@ Forecasts appear **only on the Game page**: a forecast on every card would cost 
   ("PIT allows 72.5 rec yds per game to WR1s (rank #14) ≈ +0% vs league avg 72.5. He averages 70.9."),
   then every stat for his role (real stats first, fantasy last): `Per game | His avg | OPP allows to ROLE |
   Rank | Lg avg | Defense edge | His avg vs lg`. Fantasy proj ± typical miss goes in the caption.
+- **vs box (rushing)** (RBs only, right after "vs OPP defense", before "vs coverage"). Source:
+  `report.scheme["rush_splits"][player_id]` + his `rush_edges` row (RB1/RB2 projected holders only;
+  otherwise one caption). Same chart and table as "vs coverage", reused with box columns
+  (`coverage_rows/coverage_chart/coverage_table(key="box", ...)`): bars = `shown_ypc`, tick = `league_ypc`,
+  FILLED hollow dashed, labels "Light · PIT 46%". Caption names the box mix source and the bucket cutoffs,
+  plus "Rush edge vs PIT: ... Context only". Table `table.grid.coverage.box`:
+  `Box | G | Carries | Yds/carry | TD rate | RB lg yds/carry` + Average row
+  (`report.coverage_avg_row(splits, count="carries", ypt="ypc", league="league_ypc")`).
+- **vs coverage (2023–2025)** (right after "vs box" for RBs, else after "vs OPP defense"; Phase 7; for RBs
+  this is their receiving). Source:
+  `report.scheme["splits"][player_id]` and his row in `report.scheme["edges"]`, so it shows **only when
+  opened from a game where he is a RB/WR/TE projected holder** (gap 10). Otherwise one caption: "Coverage
+  splits show when opened from a game where he's a projected RB/WR/TE holder." If his row has a `label`,
+  show the pill (ROOKIE / LIMITED DATA) plus the table (all FILLED), and skip the chart's player bars.
+  - **Chart** (Altair horizontal bars, one row per coverage in his splits, height ≈ 28 px per row):
+    - **VALID**: solid bar = `shown_ypt` (shrunk) in his team color (offense accent, like Team vs team),
+      value printed at the bar end.
+    - **FILLED**: no solid bar. Hollow bar, gray dashed outline, width = `shown_ypt` (= league value), text
+      "FILLED · n g" at its end. It must not read as his number: different fill, color and text.
+    - **Role league avg** (`league_ypt`): a dark tick on every row, same in both states.
+    - Y label = coverage, plus the opponent's share when the profile exists: "COVER_3 · KC 28%". Rows are
+      sorted by that share (descending), coverages not in the mix last ("· KC 0%"). Without a mix, sort as
+      the splits table already is (targets, descending).
+    - Caption: "Bar = his yds/target, shrunk toward the league avg (k = 30 targets); tick = {ROLE} league
+      avg. FILLED = fewer than 4 games with a target vs that coverage: league avg shown, not his number,
+      never in the edge. KC mix % = {source}. COMBO/BLOWN/COVER_9 are not split ({x}% of KC's mix)." Plus
+      one line: "Scheme edge vs KC: ≈ +6% (covers 64% of mix). Context only: didn't predict results in
+      the 2026 backtest."
+  - **Table** `table.grid.coverage`: `Coverage | G | Tgts | Yds/tgt | TD rate | Role lg yds/tgt`.
+    Coverage cell = label + a second line with the status: "VALID" (plain) or muted "FILLED · 2 g".
+    Yds/tgt and TD rate are the **raw** values (`ypt`, `td_rate`; "—" when 0 targets); the shrunk value
+    is in the chart. Six columns, so it fits a phone with no hiding.
 - **Primetime vs normal**: from `primetime.load_splits(season, through_week, scoring)` filtered to the
   player: the position's `KEY_STATS`, then fantasy pts, plus Diff %. ⚑ "small sample" when either side
   has < 3 games. Window: last 3 REG seasons, cut at the selected week.
@@ -118,6 +231,15 @@ Forecasts appear **only on the Game page**: a forecast on every card would cost 
 ├ vs KC defense ───────────────────────────────────────────┤
 │ KC allows 92.1 rush yds/game to RB1s (#28) ▲ +24% ...    │
 │ rush yds 68.0 | 92.1 | #28 | 74.3 | ▲ +24% | ≈ -8%  ...  │
+├ vs coverage (2023–2025) ─────────────────────────────────┤
+│ COVER_1 · KC 30%  ████████ 8.9   |                       │
+│ COVER_3 · KC 22%  ██████ 7.1   |                         │
+│ COVER_0 · KC 5%   ┄┄┄┄┄┄┄ FILLED · 2 g  |   (| = RB1 lg) │
+│ Coverage     G  Tgts Yds/tgt TD rate Role lg             │
+│ COVER_1      9  31   9.6     6%      7.4                 │
+│  VALID                                                    │
+│ COVER_0      2  3    4.0     0%      6.8                 │
+│  FILLED · 2 g                                             │
 ├ Primetime vs normal (rush yds, car, rec, rec yds, fpts) ─┤
 ├ Trend (2026) ▁▃▅▂▇▅▆▃▅▇  avg 17.8 ─ ─ ─ ─────────────────┤
 ├ Game log ────────────────────────────────────────────────┤
@@ -127,14 +249,20 @@ Forecasts appear **only on the Game page**: a forecast on every card would cost 
 
 ## Style
 - Use the Streamlit theme `base` unset so it follows the OS light/dark setting, with neutral surfaces.
-  Team colors (`team_color`) appear **only as accents**: the 4px card edge, the header underline and the
-  offense bars. Never put text on a team color.
+  Team colors (`team_color`) appear **only as accents**: the 4px card edge, the header underline, the
+  offense bars and the VALID coverage bars. Never put text on a team color.
 - Semantic colors use Streamlit's native `:green[]` / `:red[]` / `:gray[]` / `:orange[]` markdown, which
   is readable in both themes. Status pills use `st.badge` if available, otherwise colored markdown.
+  New pills: `.pill.info` (gray: ROOKIE, LIMITED DATA) and `.pill.flagged` (orange: NEW DEF COACH,
+  NEW COACH – NO HISTORY), using the existing `--muted`/`--line` and `--orange`/`--orange-bg` vars.
 - Numbers are right-aligned with one decimal and tabular figures. There are no gridlines on charts and
   no 3-D effects.
 - Mobile: columns stack, the grid collapsed row stays at ≤ 8 columns with the Player column first, and
   the detail stats live in the expander. The sidebar collapses by default on narrow screens.
+- Phones (`max-width: 640px`), Phase 7 tables: **no hidden columns**. `table.scheme` and
+  `table.coverage` drop to 0.8rem and let the first column wrap (`white-space: normal`), like
+  `table.matchup`. Mix bar rows are block HTML (label · bar · %), so they wrap instead of scrolling.
+  Chart rows keep their printed values; nothing is tooltip-only.
 
 ## Data gaps (builder must handle; don't fake)
 1. **Weather numbers are not in `Report.header`**: it only has `weather_note` and `weather_flags`. The
@@ -157,3 +285,10 @@ Forecasts appear **only on the Game page**: a forecast on every card would cost 
    game, so they are not designed. **Headshots**: not designed for, since no column was verified.
 8. **Game-day inactives** are not in the data (see injury footnote). The UI must not imply that a player
    is confirmed active.
+9. **Scheme profile has no league context**: no league blitz % / sacks + QB hits % and no man/zone split
+   (`defense_man_zone_type` is not aggregated). Show the team numbers plain; don't add comparisons.
+10. **Coverage splits exist only for a game's RB/WR/TE projected holders** (`game_scheme` takes `holders`,
+   not "if he sits" backups or QBs). The player page does not call `scheme.player_coverage_splits` on its
+   own (it needs `load_scheme_data`, which is heavy, plus a role). Add later if wanted.
+11. **Scheme caveat text** lives inside `report.scheme_lines`. Split those three bullets into a small
+   `report.scheme_footnotes()` so the app and CLI share one copy (no retyping in the app).

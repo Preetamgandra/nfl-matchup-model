@@ -7,9 +7,10 @@ import streamlit as st
 
 from html import escape
 
-from components import (PAGES, context, edge_parts, link_params, load_player_log, load_report,
-                        load_splits, load_teams, logo_html, need_param, table_html)
-from nflmodel import report
+from components import (PAGES, chart_team_color, context, coverage_chart, coverage_rows,
+                        coverage_table, edge_parts, label_pill, link_params, load_player_log,
+                        load_report, load_splits, load_teams, logo_html, need_param, table_html)
+from nflmodel import report, scheme
 
 season, week, scoring = context()
 player_id = need_param("player", "Pick a game on the Week slate, then a player in its grid.")
@@ -105,6 +106,73 @@ elif game_id:
     st.caption("Not a projected role-holder in this game, so no matchup vs this defense.")
 else:
     st.caption("Open this player from a game to see him vs that defense.")
+
+# ---------- vs box (RB rushing, context only) ----------
+# RBs are judged on rushing first, so this comes before the (receiving) coverage section.
+box_splits = data.scheme.get("rush_splits", {}).get(player_id) if data is not None else None
+if group == "RB" and data is not None and data.scheme:
+    st.subheader("vs box (rushing)")
+    if box_splits is None:
+        st.caption("Box splits show when opened from a game where he's a projected RB1/RB2.")
+if box_splits is not None:
+    rush_row = data.scheme["rush_edges"].filter(pl.col("player_id") == player_id).row(0, named=True)
+    opponent = rush_row["opponent"]
+    box_mix = data.scheme["defenses"][opponent]["box_mix"]
+    if rush_row["label"]:
+        st.markdown(label_pill(rush_row["label"], "info"), unsafe_allow_html=True)
+    rows = coverage_rows(box_splits, box_mix, opponent, key="box")
+    st.altair_chart(coverage_chart(rows, chart_team_color(rush_row["team"], teams),
+                                   show_player=not rush_row["label"], key="box", value="shown_ypc",
+                                   league="league_ypc", unit="Yds/carry"), width="stretch")
+    bar_text = (f"No player data ({rush_row['label']}): ticks only. " if rush_row["label"] else
+                f"Bar = his yds/carry, shrunk toward the league avg (k = {scheme.SHRINK_K} carries); ")
+    st.caption(f"{bar_text}"
+               f"tick = {rush_row['role']} league avg. FILLED = fewer than {scheme.MIN_GAMES} games "
+               "with a carry vs that box: league avg shown, not his number, never in the edge. "
+               f"{opponent} box mix % = {data.scheme['defenses'][opponent]['box_source']}. "
+               f"Light ≤ {scheme.LIGHT_BOX_MAX} in the box, Stacked ≥ {scheme.STACKED_BOX_MIN} "
+               "(often short yardage / goal line).")
+    if rush_row["label"] is None and rush_row["edge"] is not None:
+        edge_text, _ = edge_parts(rush_row["edge"])
+        st.caption(f"Rush edge vs {opponent}: {edge_text} (covers "
+                   f"{report._pct_plain(rush_row['mix_covered'])} of mix). Context only: didn't "
+                   "predict results in the 2026 backtest.")
+    coverage_table(box_splits, key="box", count="carries", ypt="ypc", league="league_ypc",
+                   headers=("Box", "G", "Carries", "Yds/carry", "TD rate", "RB lg yds/carry"),
+                   css="coverage box")
+
+# ---------- vs coverage (2023-2025, context only) ----------
+coverage_splits = data.scheme.get("splits", {}).get(player_id) if data is not None else None
+if data is not None and data.scheme:
+    st.subheader("vs coverage (2023–2025)")
+if coverage_splits is None:
+    if data is None or data.scheme:
+        st.caption("Coverage splits show when opened from a game where he's a projected "
+                   "RB/WR/TE holder.")
+else:
+    edge_row = data.scheme["edges"].filter(pl.col("player_id") == player_id).row(0, named=True)
+    opponent = edge_row["opponent"]
+    mix = data.scheme["defenses"][opponent]["mix"]
+    if edge_row["label"]:
+        st.markdown(label_pill(edge_row["label"], "info"), unsafe_allow_html=True)
+    rows = coverage_rows(coverage_splits, mix, opponent)
+    st.altair_chart(coverage_chart(rows, chart_team_color(edge_row["team"], teams),
+                                   show_player=not edge_row["label"]), width="stretch")
+    source = data.scheme["defenses"][opponent]["source"]
+    unsplit = report._pct_plain(report.unsplit_share(mix)) if mix.height else "n/a"
+    bar_text = (f"No player data ({edge_row['label']}): ticks only. " if edge_row["label"] else
+                f"Bar = his yds/target, shrunk toward the league avg (k = {scheme.SHRINK_K} targets); ")
+    st.caption(f"{bar_text}"
+               f"tick = {edge_row['role']} league avg. FILLED = fewer than {scheme.MIN_GAMES} games "
+               "with a target vs that coverage: league avg shown, not his number, never in the edge. "
+               f"{opponent} mix % = {source}. COMBO/BLOWN/COVER_9 are not split ({unsplit} of "
+               f"{opponent}'s mix).")
+    if edge_row["label"] is None and edge_row["edge"] is not None:
+        edge_text, _ = edge_parts(edge_row["edge"])
+        st.caption(f"Scheme edge vs {opponent}: {edge_text} (covers "
+                   f"{report._pct_plain(edge_row['mix_covered'])} of mix). Context only: didn't "
+                   "predict results in the 2026 backtest.")
+    coverage_table(coverage_splits)
 
 # ---------- primetime vs normal ----------
 st.subheader("Primetime vs normal")

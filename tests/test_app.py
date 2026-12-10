@@ -51,6 +51,18 @@ def test_slate_shows_a_card_per_game_for_current_week(app):
     assert app.query_params["week"] == str(week)
 
 
+def test_slate_shows_td_board(app):
+    app.query_params.update({"season": "2026", "week": "13"})
+    app.run()
+    assert not app.exception
+    text = all_text(app)
+    assert "TD board" in text
+    assert "Top 10 TD scorers" in text and "Where defenses give up TDs" in text
+    assert text.count('class="grid tdboard') == 2
+    assert "Stats through week 12" in text and "QBs are left out" in text
+    assert "top TD role vs" in text  # at least one 🎯 signal this week
+
+
 def test_game_page_shows_every_section(app):
     app.query_params["game"] = GAME_ID
     app.run().switch_page("views/game.py")
@@ -72,6 +84,8 @@ def test_game_page_shows_every_section(app):
     for label in ["pass yds (gross)", "rush yds", "carries", "receptions", "rec yds"]:
         assert f"<td class=\"\">{label}</td>" in text, label
     assert "fantasy pts (PPR) · proj" in text
+    assert "Matchup heat map" in text
+
     assert "Primetime splits — this game is SNF" in text
     assert "player?season=2026" in text and 'target="_self"' in text  # player links in the grid
     assert "Takeaways" in text
@@ -97,6 +111,21 @@ def test_player_page_shows_split_and_game_log(app):
     log = app.dataframe[-1].value
     assert {"Wk", "Opp", "Role", "Fpts"} <= set(log.columns)
     assert len(log) > 0
+
+
+
+def test_heatmap_rows_cover_every_holder_stat():
+    import sys
+    sys.path.insert(0, str(APP.parent))
+    import components
+
+    data = report.build_report(GAME_ID, get=fake_get)
+    rows = components.heatmap_rows(data.positions, "ppr")
+    holders = pl.concat(list(data.positions.values())).filter(pl.col("if_sits").is_null())
+    assert rows.height == holders.height  # every stat of every projected holder, no backups
+    qb = rows.filter(pl.col("player").str.starts_with("HOU QB1"))
+    assert set(qb["stat"]) == {"Pass yds", "Pass TD", "Att", "Rush yds", "Fpts"}
+    assert "fantasy pts (PPR)" in qb["stat_name"].to_list()
 
 
 def test_game_page_without_game_says_pick_a_game(app):
@@ -139,3 +168,45 @@ def test_game_page_flags_missing_role_and_unrecorded_weather(app):
     text = all_text(app)
     assert "Not recorded" in text  # final game, schedule has no temp/wind
     assert "SF: no QB1 in data (see Injuries)." in text
+
+
+def test_game_page_shows_scheme_section(app):
+    app.query_params["game"] = GAME_ID
+    app.run().switch_page("views/game.py")
+    app.run()
+    assert not app.exception
+    text = all_text(app)
+    assert "Scheme matchups (coverage + box)" in text
+    assert "Context only." in text and "Sacks + QB hits" in text
+    # "pressure" only ever appears in the "not a full pressure rate" caveat, never as a label.
+    lower = text.lower()
+    assert lower.count("pressure") == lower.count("not a full pressure rate") > 0
+    assert 'table class="grid scheme"' in text
+    assert 'table class="grid scheme rush"' in text and "His yds/carry" in text
+    assert text.index("RB rushing vs PIT box") < text.index("receiving vs PIT coverage")
+    assert "Box mix vs runs" in text
+    assert "How the scheme edges work" in [e.label for e in app.expander]
+
+
+def test_player_page_shows_coverage_from_game(app):
+    data = report.build_report(GAME_ID, get=fake_get)
+    holder = data.scheme["edges"].filter(pl.col("label").is_null()).row(0, named=True)
+    app.query_params.update({"player": holder["player_id"], "team": holder["team"], "game": GAME_ID})
+    app.run().switch_page("views/player.py")
+    app.run()
+    assert not app.exception
+    text = all_text(app)
+    assert "vs coverage (2023–2025)" in text
+    assert 'table class="grid coverage"' in text and "Scheme edge vs " in text
+
+
+def test_rb_player_page_shows_box_before_coverage(app):
+    data = report.build_report(GAME_ID, get=fake_get)
+    rb = data.scheme["rush_edges"].row(0, named=True)
+    app.query_params.update({"player": rb["player_id"], "team": rb["team"], "game": GAME_ID})
+    app.run().switch_page("views/player.py")
+    app.run()
+    assert not app.exception
+    text = all_text(app)
+    assert text.index("vs box (rushing)") < text.index("vs coverage (2023–2025)")
+    assert 'table class="grid coverage box"' in text and "Yds/carry" in text

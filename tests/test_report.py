@@ -286,7 +286,13 @@ def test_real_past_week_report_has_no_leakage(monkeypatch, tmp_path):
 
     monkeypatch.setattr(roles, "PROCESSED_DIR", tmp_path)  # don't overwrite the real cache
     monkeypatch.setattr(report.weather, "weather_for_game", lambda *args, **kwargs: NO_WEATHER)
-    full = report.render_text(report.build_report(game_id))
+    full_data = report.build_report(game_id)
+    # The final score + Results section use the game's own result on purpose (post-game
+    # review); everything else must match the cut data.
+    assert full_data.results.height > 0
+    full_data.results = pl.DataFrame()
+    full_data.header["away_score"] = full_data.header["home_score"] = None
+    full = report.render_text(full_data)
 
     original = {name: getattr(ingest, name) for name in
                 ["load_schedules", "load_player_stats", "load_snap_counts",
@@ -323,12 +329,22 @@ def test_real_past_week_report_has_no_leakage(monkeypatch, tmp_path):
     monkeypatch.setattr(ingest, "load_rosters_weekly", cut_by_week("load_rosters_weekly", 8))
     monkeypatch.setattr(ingest, "load_injuries", cut_by_week("load_injuries", 8))
     monkeypatch.setattr(ingest, "load_depth_charts", cut_depth)
+    # Scheme section: this season's pbp (sacks + QB hits) and FTN (blitz) cut at week 7 too.
+    original_cached = ingest.load_cached
+
+    def cut_cached(name, load_function, year, *args, **kwargs):
+        df = original_cached(name, load_function, year, *args, **kwargs)
+        if year == season and name in ["pbp", "ftn_charting"]:
+            return df.filter(pl.col("week") <= 7)
+        return df
+    monkeypatch.setattr(ingest, "load_cached", cut_cached)
 
     # sanity: the cut really removed later weeks
     assert ingest.load_player_stats(season)["week"].max() == 7
     truncated = report.render_text(report.build_report(game_id))
 
     assert "weeks 1-7 only" in full
+    assert "## Scheme (coverage) matchups" in full and "weeks 1-7 (" in full
     assert truncated == full
 
 
@@ -346,3 +362,149 @@ def test_real_report_has_typical_miss_when_backtest_saved():
     assert data.header["precip_pct"] == 10
     if report.backtest.load_results(2026, "ppr") is not None:
         assert data.typical_miss is not None and data.typical_miss > 0
+
+
+# ---------- results (final games) ----------
+
+def test_score_text():
+    header = {"game_id": "2026_13_KC_LA", "away_score": 17, "home_score": 10}
+    assert report.score_text(header) == "Final: KC 17 – LA 10 (KC won)"
+    assert report.score_text({**header, "home_score": 17}).endswith("(tie)")
+    assert report.score_text({**header, "away_score": None, "home_score": None}) is None
+
+
+def test_game_results_actual_vs_avg_and_projection():
+    rows = pl.DataFrame([
+        {**matchups.matchup_row("KC", "LA", "WR1", "A", 5, stat, player_avg=avg, league_avg=1,
+                                def_games=5, def_allowed=1, def_rank=1, player_id="a"),
+         "projection": 12.0}
+        for stat, avg in [("receiving_yards", 50.0), ("fantasy_points", 10.0)]
+    ] + [
+        {**matchups.matchup_row("KC", "LA", "WR2", "B", 5, "fantasy_points", player_avg=8.0,
+                                league_avg=1, def_games=5, def_allowed=1, def_rank=1,
+                                player_id="b"), "projection": 8.0},
+    ])
+    clean = pl.DataFrame({"game_id": ["g", "other"], "player_id": ["a", "b"],
+                          **{stat: [0.0, 5.0] for stat in defense.STAT_COLUMNS}})
+    clean = clean.with_columns(pl.Series("receiving_yards", [75.0, 5.0]),
+                               pl.Series("fantasy_points", [15.0, 5.0]))
+    out = report.game_results(rows, clean, "g")
+    yards = out.filter(pl.col("stat") == "receiving_yards").row(0, named=True)
+    assert yards["actual"] == 75.0 and yards["diff_pct"] == pytest.approx(0.5)
+    assert yards["projection"] is None  # projection only on the fantasy row
+    a_fpts = out.filter(pl.col("player_id") == "a", pl.col("stat") == "fantasy_points").row(0, named=True)
+    assert a_fpts["proj_miss"] == pytest.approx(3.0)
+    b_fpts = out.filter(pl.col("player_id") == "b").row(0, named=True)
+    assert b_fpts["actual"] is None  # no stat line in game "g" (his row is another game)
+    summary = report.results_summary(out)
+    assert "missed by 3.0" in summary and "1 players" in summary and "1 with no stats" in summary
+
+
+def test_real_final_game_has_results():
+    data = report.build_report("2026_13_KC_LA", get=fake_get)
+    assert data.header["away_score"] is not None
+    assert data.results.height > 0
+    assert data.results["actual"].is_not_null().any()
+
+
+def test_scheme_section_text():
+    profile = {"team": "DEN", "caller": "Coach X", "flags": ["NEW DEF COACH"],
+               "source": "Coach X's defenses: DEN 2025", "through_week": 2, "dropbacks": 60,
+               "blitz_pct": 0.25, "sacks_hits_pct": 0.1,
+               "mix": pl.DataFrame({"coverage": ["COVER_3", "COVER_1"], "share": [0.6, 0.4]})}
+    edges = pl.DataFrame({
+        "team": ["KC", "KC"], "opponent": ["DEN", "DEN"], "role": ["WR1", "WR2"],
+        "player_id": ["a", "b"], "player": ["A", "B"], "label": [None, "LIMITED DATA"],
+        "edge": [0.1, None], "player_ypt": [8.8, None], "league_ypt": [8.0, None],
+        "mix_covered": [0.6, None], "past_targets": [50, 3]})
+    split = pl.DataFrame({"coverage": ["COVER_3"], "games": [5], "targets": [9], "ypt": [9.0],
+                          "td_rate": [0.1], "shown_ypt": [8.2], "shown_td_rate": [0.05],
+                          "status": ["VALID"]})
+    data = report.Report(header={}, scoring="ppr", through_week=2)
+    data.scheme = {"defenses": {"KC": {**profile, "team": "KC", "flags": []}, "DEN": profile},
+                   "edges": edges, "splits": {"a": split, "b": split}}
+    text = "\n".join(report.scheme_lines(data))
+    for part in ["## Scheme (coverage) matchups", "DEN defense** (vs KC): play-caller Coach X "
+                 "[NEW DEF COACH]", "COVER_3 60%, COVER_1 40%", "blitz 25%, sacks + QB hits 10%",
+                 "+10%", "LIMITED DATA", "Covers % of mix"]:
+        assert part in text, part
+    assert report.scheme_lines(report.Report(header={}, scoring="ppr", through_week=2)) == []
+
+
+def test_scheme_footnotes_shared_and_mix_helpers():
+    footnotes = report.scheme_footnotes()
+    assert len(footnotes) == 4 and "not a full pressure rate" in footnotes[2]
+    mix = pl.DataFrame({"coverage": ["COVER_3", "COVER_1", "COMBO", "BLOWN"],
+                        "share": [0.5, 0.3, 0.15, 0.05]})
+    top = report.mix_rows(mix, top=2)
+    assert [label for label, _ in top] == ["COVER_3", "COVER_1", "Other"]
+    assert abs(top[2][1] - 0.2) < 1e-9
+    assert report.mix_rows(mix) == list(zip(mix["coverage"], mix["share"]))
+    assert abs(report.unsplit_share(mix) - 0.2) < 1e-9
+
+
+def test_coverage_avg_row_weights_rates_by_targets():
+    splits = pl.DataFrame({"coverage": ["COVER_1", "COVER_0"], "games": [10, 4],
+                           "targets": [30, 10], "ypt": [10.0, 2.0], "td_rate": [0.1, 0.5],
+                           "league_ypt": [8.0, 4.0]})
+    avg = report.coverage_avg_row(splits)
+    assert avg["games"] == 7 and avg["targets"] == 20
+    assert avg["ypt"] == pytest.approx((300 + 20) / 40)       # not the plain mean (6.0)
+    assert avg["td_rate"] == pytest.approx((3 + 5) / 40)
+    assert avg["league_ypt"] == pytest.approx((240 + 40) / 40)
+    assert report.coverage_avg_row(splits.with_columns(pl.lit(0).alias("targets"))) is None
+
+
+def test_coverage_avg_row_box_columns_weight_by_carries():
+    splits = pl.DataFrame({"box": ["Light", "Normal", "Stacked"], "games": [10, 8, 3],
+                           "carries": [60, 30, 0], "ypc": [5.0, 4.0, None],
+                           "td_rate": [0.05, 0.1, None], "league_ypc": [4.5, 4.0, 3.2]})
+    avg = report.coverage_avg_row(splits, count="carries", ypt="ypc", league="league_ypc")
+    assert avg["games"] == 7 and avg["carries"] == 30
+    assert avg["ypc"] == pytest.approx((300 + 120) / 90)
+    assert avg["td_rate"] == pytest.approx((3 + 3) / 90)
+    assert avg["league_ypc"] == pytest.approx((270 + 120) / 90)  # 0-carry Stacked weighs 0
+    mix = pl.DataFrame({"box": ["Normal", "Light"], "share": [0.6, 0.4]})
+    assert report.box_mix_rows(mix) == [("Light", 0.4), ("Normal", 0.6), ("Stacked", 0)]
+
+
+def test_scheme_edge_avg_row_skips_players_without_edge():
+    edges = pl.DataFrame({"edge": [0.10, -0.02, None], "player_ypt": [9.0, 7.0, None],
+                          "league_ypt": [8.0, 7.2, None], "mix_covered": [0.9, 0.8, None]})
+    avg = report.scheme_edge_avg_row(edges)
+    assert avg["players"] == 2
+    assert avg["edge"] == pytest.approx(0.04) and avg["player_ypt"] == pytest.approx(8.0)
+    assert avg["mix_covered"] == pytest.approx(0.85)
+    assert report.scheme_edge_avg_row(edges.filter(pl.col("edge").is_null())) is None
+
+
+def test_scheme_section_rush_before_receiving():
+    profile = {"team": "DEN", "caller": "Coach X", "flags": [], "source": "s", "through_week": 5,
+               "dropbacks": 0, "mix": pl.DataFrame({"coverage": ["COVER_3"], "share": [1.0]}),
+               "box_mix": pl.DataFrame({"box": ["Normal", "Light"], "share": [0.6, 0.4]}),
+               "box_source": "DEN 2026 run plays under Coach X, weeks 1-5 (5 games)"}
+    rush = pl.DataFrame({
+        "team": ["KC", "KC"], "opponent": ["DEN", "DEN"], "role": ["RB1", "RB2"],
+        "player_id": ["r", "s"], "player": ["R", "S"], "label": [None, "ROOKIE"],
+        "edge": [0.05, None], "player_ypc": [4.4, None], "league_ypc": [4.2, None],
+        "mix_covered": [1.0, None], "carries": [300, 0]})
+    split = pl.DataFrame({"box": ["Light"], "games": [5], "carries": [40], "ypc": [4.5],
+                          "td_rate": [0.02], "shown_ypc": [4.4], "shown_td_rate": [0.02],
+                          "status": ["VALID"]})
+    edges = pl.DataFrame({
+        "team": ["KC"], "opponent": ["DEN"], "role": ["RB1"], "player_id": ["r"], "player": ["R"],
+        "label": ["LIMITED DATA"], "edge": [None], "player_ypt": [None], "league_ypt": [None],
+        "mix_covered": [None], "past_targets": [3]}, schema_overrides={"edge": pl.Float64})
+    cov = pl.DataFrame({"coverage": ["COVER_3"], "games": [1], "targets": [3], "ypt": [5.0],
+                        "td_rate": [0.0], "shown_ypt": [6.0], "shown_td_rate": [0.03],
+                        "status": ["FILLED – 1 games"]})
+    data = report.Report(header={}, scoring="ppr", through_week=5)
+    data.scheme = {"defenses": {"KC": {**profile, "team": "KC"}, "DEN": profile}, "edges": edges,
+                   "splits": {"r": cov}, "rush_edges": rush, "rush_splits": {"r": split, "s": split}}
+    text = "\n".join(report.scheme_lines(data))
+    assert "Box mix vs runs (from DEN 2026 run plays under Coach X, weeks 1-5 (5 games)): Light 40%, Normal 60%, Stacked 0%" in text
+    assert text.index("### RB rushing vs box") < text.index("### Receiving vs coverage")
+    assert "+5%" in text and "ROOKIE" in text and "Rush edge (yds/carry)" in text
+    avg = report.rush_edge_avg_row(rush)
+    assert avg["players"] == 1 and abs(avg["edge"] - 0.05) < 1e-9
+    assert report.rush_edge_avg_row(rush.filter(pl.col("edge").is_null())) is None

@@ -96,6 +96,7 @@ table.grid tr.first td, table.grid tr.more td { border-bottom: none; padding-bot
 table.grid tr.more td, table.grid tr.fpts td { padding-top: 0.1rem; }
 table.grid tr.first td.num { font-weight: 600; }  /* first row = the headline stat */
 table.grid tr.fpts td { color: var(--muted); font-size: 0.8rem; }
+table.grid tr.avg td { font-weight: 600; border-top: 2px solid var(--muted); }  /* coverage avg row */
 table.grid tr.backup td, table.grid tr.backup a, table.grid tr.backup .edge { color: var(--muted); }
 table.grid tr.backup td:first-child { padding-left: 1.2rem; }
 table.wrap td { white-space: normal; min-width: 6rem; }
@@ -114,19 +115,54 @@ table.wrap td { white-space: normal; min-width: 6rem; }
 .pill.out { color: var(--down); background: var(--red-bg); }
 .pill.doubtful { color: var(--orange); background: var(--orange-bg); }
 .pill.questionable { color: var(--yellow); background: var(--yellow-bg); }
+.pill.info { color: var(--muted); background: var(--line); }
+.pill.flagged { color: var(--orange); background: var(--orange-bg); }
 .flag { color: var(--orange); }
+.pill.signal { color: var(--up); background: var(--line); cursor: help; }
+
+/* Slate TD board: two narrow tables side by side, so text cells wrap (never scroll sideways). */
+table.tdboard td:first-child, table.tdboard td:last-child, table.tdboard th { white-space: normal; }
+table.tdboard td { vertical-align: top; }
+table.tdboard.defenses th:last-child, table.tdboard.defenses td:last-child { text-align: left; }
+table.tdboard .role { font-size: 1.05rem; }
+
+/* Phase 7 scheme: muted second line in a cell ("WR1 · 212 tgts 23-25", "FILLED · 2 g"). */
+table.grid .sub { display: block; color: var(--muted); font-size: 0.75rem; }
+table.grid .sub.plain { color: inherit; }
+/* Coverage mix: block rows (label · neutral gray bar · %), so they wrap instead of scrolling. */
+.mix { margin: 0.25rem 0 0.75rem; font-size: 0.85rem; font-variant-numeric: tabular-nums; }
+.mix-row { display: flex; align-items: center; gap: 0.5rem; }
+.mix-label { flex: 0 0 5.5rem; }
+.mix-track { flex: 1 1 auto; height: 0.6rem; background: var(--line); border-radius: 2px; }
+.mix-fill { display: block; height: 100%; background: #9AA0A6; border-radius: 2px; }
+.mix-pct { flex: 0 0 2.5rem; text-align: right; }
 
 /* Phones: keep the numbers on screen. Grid drops Role + G (role shows under the name);
    the player's vs-defense table drops Lg avg. Player names may wrap. */
 .phone-only { display: none; }
 @media (max-width: 640px) {
+  table.results th:nth-child(2), table.results td:nth-child(2),
   table.matchup th:nth-child(2), table.matchup td:nth-child(2),
   table.matchup th:nth-child(3), table.matchup td:nth-child(3),
   table.vsdef th:nth-child(7), table.vsdef td:nth-child(7) { display: none; }
-  table.matchup { font-size: 0.8rem; }
+  table.matchup, table.results { font-size: 0.8rem; }
+  table.results th, table.results td:first-child, table.results td:nth-child(3),
+  table.results td:last-child { white-space: normal; }
   table.matchup td:first-child { white-space: normal; min-width: 5.5rem; }
   table.matchup td:nth-child(4) { white-space: normal; }
   .phone-only { display: block; color: var(--muted); font-size: 0.75rem; }
   table.grid th, table.grid td { padding-left: 0.3rem; padding-right: 0.3rem; }
   table.grid tr.fpts td { white-space: normal; }
+  /* Phase 7 tables: no hidden columns, smaller text, first column wraps. */
+  table.scheme, table.coverage { font-size: 0.8rem; }
+  table.scheme th, table.coverage th, table.scheme td:first-child,
+  table.coverage td:first-child { white-space: normal; }
+  /* TD board: no hidden columns either; smaller text and every cell may wrap. */
+  table.tdboard { font-size: 0.8rem; }
+  table.tdboard td { white-space: normal; }
 }
+
+/* Final games: winner normal + bold score, loser dimmed. */
+.team.lost, .score.lost { opacity: 0.45; }
+.score { font-size: 1.4rem; font-weight: 700; margin: 0 0.4rem; font-variant-numeric: tabular-nums; }
+.score.lost { font-weight: 500; }

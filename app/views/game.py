@@ -6,9 +6,10 @@ import streamlit as st
 
 from html import escape
 
-from components import (NEUTRAL_GRAY, PAGES, chart_team_color, context, link_params, load_report,
-                        load_teams, logo_html, need_param, pill_html, primetime_badge, table_html,
-                        team_grid, weather_chip)
+from components import (HEAT_CLAMP, HEAT_COLOR_BY, NEUTRAL_GRAY, PAGES, chart_team_color, context,
+                        defense_card, heatmap_rows, link_params, load_report, load_teams, logo_html, loser,
+                        matchup_heatmap, need_param, pill_html, primetime_badge, results_table,
+                        scheme_edge_table, table_html, team_grid, weather_chip)
 from nflmodel import report
 
 season, week, scoring = context()
@@ -26,8 +27,14 @@ teams = load_teams(int(game_id[:4]))
 
 # ---------- 1. header ----------
 st.page_link(PAGES["slate"], label="← Week slate", query_params=link_params())
-st.markdown(f'<div class="game-title">{logo_html(away, teams, 48, underline=True)}'
-            f'<span>@</span>{logo_html(home, teams, 48, underline=True)}</div>',
+lost = loser(away, home, header["away_score"], header["home_score"])
+sides = []
+for team, score in [(away, header["away_score"]), (home, header["home_score"])]:
+    side = logo_html(team, teams, 48, underline=True, lost=team == lost)
+    if score is not None:
+        side += f'<span class="score{" lost" if team == lost else ""}">{score}</span>'
+    sides.append(side)
+st.markdown(f'<div class="game-title">{sides[0]}<span>@</span>{sides[1]}</div>',
             unsafe_allow_html=True)
 st.subheader(header["title"])
 with st.container(horizontal=True, vertical_alignment="center"):
@@ -37,9 +44,24 @@ with st.container(horizontal=True, vertical_alignment="center"):
     weather_chip(header)
     st.badge(report.SCORING_LABEL[data.scoring], color="gray")
 
+final = report.score_text(header)
+if final:
+    st.markdown(f"**{final}**")
+
 if data.message:
     st.info(data.message)
     st.stop()
+
+# ---------- 1b. results vs model (final games) ----------
+if data.results.height:
+    st.subheader("Results vs model")
+    st.caption(report.results_summary(data.results))
+    for tab, team in zip(st.tabs([away, home]), [away, home]):
+        with tab:
+            results_table(data.results.filter(pl.col("team") == team))
+    st.caption("Pre-game avg and Proj use only games before this week (what the model knew at "
+               f"kickoff). ▲/▼ = actual at least {report.EDGE_PCT:.0%} above/below his avg. "
+               "\"no stats\" = no stat line for this game (didn't play, or played without a touch).")
 
 # ---------- 2. injuries ----------
 st.subheader("Injuries")
@@ -66,7 +88,26 @@ for team, info in data.injuries.items():
                     unsafe_allow_html=True)
 st.caption("Game-day inactives are not in the data: nobody here is confirmed active.")
 
-# ---------- 3. matchup grid ----------
+# ---------- 3. matchup heat map ----------
+st.subheader("Matchup heat map")
+heat_rows = heatmap_rows(data.positions, data.scoring)
+if heat_rows.height:
+    color_by = st.segmented_control(
+        "Color by", list(HEAT_COLOR_BY), default="defense_vs_league",
+        format_func=lambda key: HEAT_COLOR_BY[key]) or "defense_vs_league"
+    groups = heat_rows["group"].unique(maintain_order=True).to_list()
+    for group in groups:
+        st.markdown(f"**{group}**")
+        st.altair_chart(matchup_heatmap(heat_rows.filter(pl.col("group") == group), color_by,
+                                        legend=group == groups[-1]), width="stretch")
+    st.caption("Each cell = the player's per-game avg. Color: green = this defense allows more of "
+               "that stat to his role than the league avg (or, with Player avg vs league, he "
+               "produces more than a typical player in his role); red = less; scale tops out at "
+               f"±{HEAT_CLAMP:.0%}. Hover a cell for the numbers. ⚑ small sample.")
+else:
+    st.caption("No projected players.")
+
+# ---------- 4. matchup grid ----------
 tabs = st.tabs(list(data.positions))
 for tab, (group, table) in zip(tabs, data.positions.items()):
     with tab:
@@ -121,6 +162,37 @@ if data.team_table.height:
             st.altair_chart(team_chart(stat), width="stretch")
     st.caption("Colored bar = offense avg (off rank: 1 = most). Gray bar = what that defense allows "
                "(def rank: 1 = fewest allowed). Pass yds are gross (sack yards not subtracted).")
+
+# ---------- 4b. scheme matchups (coverage + box, context only) ----------
+if data.scheme:
+    st.subheader("Scheme matchups (coverage + box)")
+    st.caption("Context only. In the 2026 backtest (weeks 4–12) neither the coverage edge nor the "
+               "RB rush (box) edge predicted results, so they are not used in projections or "
+               "takeaways.")
+    for column, (defense, offense) in zip(st.columns(2), [(home, away), (away, home)]):
+        with column:
+            defense_card(data.scheme["defenses"][defense], offense)
+    rush_edges = data.scheme.get("rush_edges")
+    for offense, defense in [(away, home), (home, away)]:
+        # RBs are judged on rushing first; their receiving edge follows in the coverage table.
+        if rush_edges is not None:
+            rush = rush_edges.filter(pl.col("team") == offense)
+            st.markdown(f"{logo_html(offense, teams, 24, underline=True)} RB rushing vs {defense} box",
+                        unsafe_allow_html=True)
+            if rush.height:
+                scheme_edge_table(rush, game_id, kind="rush")
+            else:
+                st.caption(f"No projected {offense} RB holders.")
+        edges = data.scheme["edges"].filter(pl.col("team") == offense)
+        st.markdown(f"{logo_html(offense, teams, 24, underline=True)} receiving vs {defense} coverage",
+                    unsafe_allow_html=True)
+        if edges.height:
+            scheme_edge_table(edges, game_id)
+        else:
+            st.caption(f"No projected {offense} RB/WR/TE holders.")
+    with st.expander("How the scheme edges work"):
+        lines = report.scheme_footnotes() + (report.rush_footnotes() if rush_edges is not None else [])
+        st.markdown("\n".join(f"- {line}" for line in lines))
 
 # ---------- 5. primetime splits ----------
 if header["is_primetime"]:

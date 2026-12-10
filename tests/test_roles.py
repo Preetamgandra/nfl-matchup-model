@@ -205,11 +205,14 @@ def test_one_rb1_and_one_wr1_per_team_game(weekly, real_team_games):
 
 @pytest.fixture(scope="module")
 def real_team_games():
-    """Every team that played a completed REG game, from the schedule."""
+    """Every team that played a completed REG game, from the schedule. Only weeks with
+    snap counts: nflverse publishes them a day or so after player stats."""
     from nflmodel import ingest
 
+    snap_weeks = ingest.load_snap_counts()["week"].max()
     played = ingest.load_schedules().filter(
-        pl.col("game_type") == "REG", pl.col("home_score").is_not_null()
+        pl.col("game_type") == "REG", pl.col("home_score").is_not_null(),
+        pl.col("week") <= snap_weeks,
     )
     return played.height * 2
 

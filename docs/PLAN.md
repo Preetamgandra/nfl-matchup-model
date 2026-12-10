@@ -91,3 +91,77 @@ UI review notes for later: on phones the primetime-splits and injuries tables st
 and the player page's "His avg vs lg" column is off-screen (scrollable); the trend chart's avg label can
 sit on the line; the game log uses st.dataframe styling, unlike the HTML tables; a primetime split can
 show a different team's avg than the takeaway (mixed teams), so mention that in the splits footnote.
+
+Final-game results (slate winner/score, game page "Results vs model": actual vs pre-game avg and
+projection; `report.game_results`). Data note: nflverse posts snap counts ~a day after player stats, so a
+just-finished game has results but no week-W roles yet (roles test counts only weeks with snaps).
+Not done: big games by players who weren't projected holders aren't listed in Results.
+
+## Phase 7 — Scheme / coverage matchups (scheme-analyst)
+Coverage data = nflverse participation, 2023–2025 only (2026 not released until season ends).
+- [x] Check data first; write docs/scheme_data_notes.md (columns, coverage labels, gaps)
+- [x] Coach list: agent researches 2023–2026 HC, DC, and defensive play-caller per team → data/manual/coaches.csv. Preet confirms before use.
+- [x] Player vs coverage splits (targets, yds/target, TD rate) per coverage type
+- [x] 4-game rule: a game counts only if player had ≥1 target vs that coverage; need ≥4 games for the coverage to be valid
+- [x] Under 4 games: show role average (e.g., WR1 league avg) flagged FILLED (n games) — display only, NOT used in scheme edge
+  (`scheme.py`: splits, FILLED/VALID, k=30 shrink, labels, `coverage_mix(team, season, weeks)`; no edge/coaches yet.)
+- [x] Scheme edge uses valid coverages only; show % of defense's mix covered
+- [x] Player labels: ROOKIE (2026 rookie), LIMITED DATA (no valid coverage)
+- [x] Defense profile: follow the defensive play-caller's defenses 2023–2025 (any team, as HC or DC who called it). Flag NEW DEF COACH.
+- [x] Play-caller with no 2023–2025 history: team 2025 mix + 2026 FTN blitz/pressure, flag NEW COACH – NO HISTORY
+- [x] Add Scheme Edge section to Game page + player coverage chart
+- [x] Backtest: does scheme edge beat the basic matchup edge on earlier weeks?
+  (`scheme_backtest.py`, 2026 wk 4-12, 1,137 holders with an edge: no. Correlation with actual
+  rec yds minus his avg: scheme -0.01, matchup +0.02; with yds/target vs his avg: -0.02 / -0.03.
+  MAE rec yds: avg 22.3, avg x (1 + scheme edge) 22.5, x (1 + matchup edge) 23.5. Display only.)
+  (Built: `coaches.py` + data/manual/caller_weeks.csv (week ranges from coaches.csv notes),
+  `scheme.defense_profile` / `scheme_edge` / `game_scheme`, report.py "Scheme (coverage) matchups"
+  text section. 2026 pass rush = FTN blitz % + pbp "sacks + QB hits" %, weeks < W.)
+- [x] stats-reviewer pass
+- [x] RB rushing edge vs defenders in the box (shown before the RB receiving edge, which stays).
+  Source: FTN `n_defense_box` (participation's `defenders_in_box` is the same data, 99.6-99.95%
+  exact match 2023-25; FTN also has 2026). Buckets Light <= 6 / Normal 7 / Stacked >= 8.
+  Carries 2023 through W-1 (designed runs, no scrambles/QB sneaks), same 4-game VALID / FILLED /
+  k = 30 rules, league yds/carry per season + RB1/RB2. Box mix = defense's own 2026 runs through
+  W-1 in the weeks the week-W caller called, once >= 4 such games; else that caller's 2023-25
+  defenses; else team prior season.
+  (`scheme.rush_plays / player_rush_splits / rush_edge / box_profile`, game_scheme `rush_edges`,
+  `rush_splits`, profile `box_mix`; report "RB rushing vs box", `report.rush_edge_avg_row`.)
+  Backtest 2026 wk 4-12 (437 RB holders with an edge): rush edge does NOT help. Corr with rush
+  yds minus his 2026 avg: rush edge -0.04, basic rush matchup edge +0.13. MAE rush yds: avg 23.9,
+  avg x (1 + rush edge) 24.4, x (1 + matchup edge) 24.7. Display only.
+  Like-for-like (yds/carry vs his 2026 avg, n=415): rush edge -0.09, matchup edge +0.04 (partly
+  regression to the mean: his 2026 carries are in both). League reference = RB1+RB2 pooled per
+  season x box (RB2 alone too thin; review 2026-12-05). Rush edge stats-reviewer: passed.
+  Box mix decisions (Preet, 2026-12-05): own 2026 mix uses only the current caller's weeks
+  (HOU, DAL, CAR, ARI switched mid-season); new caller with no history -> team 2025 mix;
+  QB sneaks excluded; own-mix cutoff 4 games (`MIN_DEFENSE_GAMES`); section header unchanged.
+- [x] stats-reviewer pass (rush edge)
+- [x] App: show the RB rush edge on the Game/player pages (game: box mix in defense cards + "RB rushing vs box" table before receiving; player: "vs box (rushing)" chart + table before "vs coverage")
+
+Phase 7 decisions (Preet, 2026-12-05):
+- Defense profile = mainly the coverage types the play-caller runs (his coverage mix), and how the
+  player performs vs those coverages. Coach details beyond the coverage mix are secondary (flags/notes).
+- Mid-season caller changes (2023–2025): split history by week, using the ranges in coaches.csv notes.
+- 2026 in-season changes (HOU, DAL, CAR, ARI): a week-W report uses that week's caller (no leakage).
+- 2026 "pressure" = pbp sacks + QB hits, labeled "sacks + QB hits" (FTN has no pressure column); blitz from FTN.
+- COMBO, BLOWN, COVER_9: out of player splits, kept in the defense mix (so "% of mix covered" stays honest).
+- coaches.csv: confirmed by Preet 2026-12-05 (low-confidence rows: NYJ, ARI, BUF, TEN, NYG, NE; see notes column).
+- Scheme edge = display/context only, NOT used in projections (backtest wks 4-12: corr -0.01, MAE 22.5 vs 22.3 baseline).
+- caller_weeks.csv guesses kept (NYJ wk10 Duker / wk11+ Glenn; ARI wk12+ Austin; BUF 2025 Babich all season).
+- Caller mixes stay pooled across 2023-25 (charting shift noted; revisit if the edge ever feeds projections).
+- No-history fallback stays team 2025 mix even if from a fired staff (flag covers it).
+
+## Phase 8 — Current-season coverage (when nflverse publishes it)
+nflverse participation stops at 2025 (`load_participation(2026)` raises "Season must be between 2016
+and 2025"; FTN 2026 has no coverage column). Usually released after the season ends.
+- [ ] Check: `uv lock --upgrade-package nflreadpy && uv sync`, then try `load_participation(2026)`
+- [ ] Add 2026 to the coverage seasons (`scheme.PAST_SEASONS`) and update the leakage guard so a week-W
+      report only uses that season's coverage through week W-1
+- [ ] Defense mix: the team's own current-season games (through W-1) first; play-caller history only as
+      fallback for early weeks (decide the cutoff, e.g. < 4 games)
+- [ ] Player splits + league avgs include current-season targets through W-1
+- [ ] Re-run the scheme backtest; stats-reviewer pass
+
+- [x] Weekly TD board logic (`tds.week_td_board`: top TD scorers by TD rate among injury-aware
+  projected holders RB1-TE1, + each defense's most TD-prone role vs league avg). UI not wired yet.

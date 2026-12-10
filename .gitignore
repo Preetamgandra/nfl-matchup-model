@@ -10,4 +10,5 @@ wheels/
 .venv
 
 # Cached nflverse data
-data/
+data/*
+!data/manual/

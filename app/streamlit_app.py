@@ -23,7 +23,11 @@ st.html(f"<style>{(APP_DIR / 'style.css').read_text()}</style>")  # all custom C
 
 def save_param(key):
     """Widget on_change: write the new value to the URL before the rerun reads it."""
-    st.query_params[key] = str(st.session_state[key])
+    # The value can be missing when Streamlit dropped widget state (e.g. a run cut short by
+    # another click): skip, the rerun re-seeds it from the URL via seed_from_url.
+    value = st.session_state.get(key)
+    if value is not None:
+        st.query_params[key] = str(value)
 
 
 def seed_from_url(key, valid, default, cast=str):

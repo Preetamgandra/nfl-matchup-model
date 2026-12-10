@@ -6,11 +6,12 @@ loaders it uses). This file only picks, formats and lays out.
 
 from html import escape
 
+import altair as alt
 import nflreadpy
 import polars as pl
 import streamlit as st
 
-from nflmodel import defense, ingest, matchups, primetime, report, weather
+from nflmodel import defense, ingest, matchups, primetime, report, tds, weather
 
 PAGES = {"slate": "views/slate.py", "game": "views/game.py", "player": "views/player.py"}
 NEUTRAL_GRAY = "#9AA0A6"  # defense bars; readable on light and dark backgrounds
@@ -49,6 +50,12 @@ def load_player_log(player_id, season, scoring, through_week):
 @st.cache_data(ttl=3600)
 def load_splits(season, through_week, scoring):
     return primetime.load_splits(season, through_week, scoring=report.SCORING[scoring])
+
+
+@st.cache_data(ttl=3600)
+def load_td_board(season, week):
+    """Week TD board (scorers, defenses, footnote). TDs don't depend on scoring."""
+    return tds.week_td_board(season, week)
 
 
 @st.cache_data(ttl=3600)
@@ -136,20 +143,32 @@ def chart_team_color(team, teams):
 
 # ---------- small pieces ----------
 
-def logo_html(team, teams, size=40, underline=False):
-    """Team logo + abbr. Team color only as an underline accent, never behind text."""
+def logo_html(team, teams, size=40, underline=False, lost=False):
+    """Team logo + abbr. Team color only as an underline accent, never behind text.
+    `lost` dims the team (final game, the other team won)."""
     info = teams.get(team, {})
     css = "team underline" if underline else "team"
+    if lost:
+        css += " lost"
     logo = info.get("team_logo_espn")
     img = f'<img src="{logo}" alt="{team} logo" width="{size}" height="{size}">' if logo else ""
     return f'<span class="{css}" style="{accent_vars(team, teams)}">{img}<b>{team}</b></span>'
 
 
-def matchup_html(away, home, teams, size=36):
-    """Slate card team line: 4px away-color edge on the left, home-color edge on the right."""
+def loser(away, home, away_score, home_score):
+    """Abbr of the team that lost a final game; None before the end or for a tie."""
+    if away_score is None or home_score is None or away_score == home_score:
+        return None
+    return home if away_score > home_score else away
+
+
+def matchup_html(away, home, teams, size=36, away_score=None, home_score=None):
+    """Slate card team line: 4px away-color edge on the left, home-color edge on the right.
+    Final games: the loser is dimmed (the score is on the card's Final line)."""
     style = accent_vars(away, teams, "away") + accent_vars(home, teams, "home")
-    return (f'<div class="matchup" style="{style}">'
-            f'{logo_html(away, teams, size)}<span class="at">@</span>{logo_html(home, teams, size)}</div>')
+    lost = loser(away, home, away_score, home_score)
+    return (f'<div class="matchup" style="{style}">{logo_html(away, teams, size, lost=away == lost)}'
+            f'<span class="at">@</span>{logo_html(home, teams, size, lost=home == lost)}</div>')
 
 
 def primetime_badge(slot):
@@ -219,6 +238,8 @@ def edge_parts(value):
         return f"▲ {text}", "up"
     if down:
         return f"▼ {text}", "down"
+    if float(text[:-1]) == 0:
+        text = "0%"  # not "-0%"
     return f"≈ {text}", "flat"
 
 
@@ -343,3 +364,273 @@ def team_grid(table, scoring, game_id, team):
     st.markdown(table_html(GRID_HEADERS, rows, numeric_from=4, css="matchup"), unsafe_allow_html=True)
     for block in ordered:
         detail_expander(block)
+
+
+# ---------- matchup heat map ----------
+
+# stat -> short column header (full name is in the tooltip), in column order.
+HEAT_STATS = {"passing_yards": "Pass yds", "passing_tds": "Pass TD", "attempts": "Att",
+              "rushing_yards": "Rush yds", "carries": "Car", "receptions": "Rec",
+              "receiving_yards": "Rec yds", "targets": "Tgt", "total_tds": "TD",
+              "fantasy_points": "Fpts"}
+HEAT_COLOR_BY = {"defense_vs_league": "Defense allows vs league",
+                 "player_vs_league": "Player avg vs league"}
+HEAT_CLAMP = 0.5  # colors max out at ±50% so one outlier doesn't wash out the rest
+
+
+def heatmap_rows(positions, scoring):
+    """Long table for the heat map: every stat row of each projected holder (both teams,
+    no 'if he sits' backups), with a row label and a column label. Formatting only."""
+    tables = [table for table in positions.values() if table.height]
+    if not tables:
+        return pl.DataFrame()
+    rows = pl.concat(tables).filter(pl.col("if_sits").is_null(), pl.col("stat").is_in(list(HEAT_STATS)))
+    out = []
+    for order, row in enumerate(rows.iter_rows(named=True)):
+        label = f"{row['team']} {row['role']} · {row['player']}"
+        if row["status"] == "Q":
+            label += " (Q)"
+        if row["small_sample"]:
+            label += " ⚑"
+        out.append({
+            "group": report.role_group(row["role"]), "player": label, "order": order, "stat": HEAT_STATS[row["stat"]],
+            "stat_name": report.stat_label(row["stat"], scoring),
+            "stat_order": list(HEAT_STATS).index(row["stat"]), "avg": row["player_avg"],
+            "avg_text": report._fmt(row["player_avg"]), "opp_allows": row["def_allowed"],
+            "rank": row["def_rank"], "league_avg": row["league_avg"],
+            "defense_vs_league": row["defense_vs_league"], "player_vs_league": row["player_vs_league"],
+        })
+    return pl.DataFrame(out)
+
+
+def matchup_heatmap(rows, color_by, legend=True):
+    """Players x stats for one position. Cell text = his per-game avg; color = `color_by`
+    (% vs league): green = more than league avg, red = less, gray = about average."""
+    players = rows.sort("order")["player"].unique(maintain_order=True).to_list()
+    stats = rows.sort("stat_order")["stat"].unique(maintain_order=True).to_list()
+    base = alt.Chart(rows).encode(
+        x=alt.X("stat:N", sort=stats, title=None,
+                axis=alt.Axis(orient="top", labelAngle=0, labelOverlap=False, labelLimit=90,
+                              labelExpr="split(datum.label, ' ')")),  # "Rec yds" on 2 lines
+        y=alt.Y("player:N", sort=players, title=None,
+                axis=alt.Axis(labelLimit=170, labelOverlap=False)),
+    )
+    cells = base.mark_rect(stroke="#FFFFFF", strokeWidth=1).encode(
+        color=alt.Color(f"{color_by}:Q", title=HEAT_COLOR_BY[color_by],
+                        scale=alt.Scale(domain=[-HEAT_CLAMP, 0, HEAT_CLAMP], clamp=True,
+                                        range=["#E06666", "#EDEDED", "#4CAF7A"]),
+                        legend=alt.Legend(format="+.0%", orient="bottom") if legend else None),
+        tooltip=[alt.Tooltip("player:N", title="Player"), alt.Tooltip("stat_name:N", title="Stat"),
+                 alt.Tooltip("avg:Q", title="His avg", format=".1f"),
+                 alt.Tooltip("opp_allows:Q", title="Opp allows", format=".1f"),
+                 alt.Tooltip("rank:Q", title="Opp rank (1 = fewest)"),
+                 alt.Tooltip("league_avg:Q", title="Lg avg", format=".1f"),
+                 alt.Tooltip("defense_vs_league:Q", title="Defense vs lg", format="+.0%"),
+                 alt.Tooltip("player_vs_league:Q", title="Player vs lg", format="+.0%")],
+    )
+    # Dark text on every cell: all three colors are light enough to read it.
+    text = base.mark_text(fontSize=12, color="#111111").encode(text="avg_text:N")
+    return (cells + text).properties(height=alt.Step(30)).configure_view(stroke=None)
+
+
+# ---------- results vs model (final games) ----------
+
+def results_table(results):
+    """One team's Results rows: actual vs pre-game avg per stat; fantasy row adds the
+    projection and its miss. Formatting only (numbers from report.game_results)."""
+    rows = []
+    last = None
+    for raw in results.iter_rows(named=True):
+        key = raw["player_id"]
+        first = key != last
+        last = key
+        fantasy = raw["stat"] == "fantasy_points"
+        stat = report.STAT_LABELS[raw["stat"]]
+        if fantasy:
+            stat += f" · proj {report._fmt(raw['projection'])}"
+        if raw["actual"] is None:
+            actual, versus = "no stats", ""
+        else:
+            actual = report._fmt(raw["actual"])
+            text, css = edge_parts(raw["diff_pct"])
+            versus = f'<span class="edge {css}">{text}</span>'
+            if raw["diff_pct"] is None:  # TDs (and 0 avgs): plain difference, not a %
+                versus = f"{raw['diff']:+.1f}"
+            if fantasy and raw["proj_miss"] is not None:
+                versus += f" · {raw['proj_miss']:+.1f} vs proj"
+        lead = [escape(raw["player"]), raw["role"]] if first else ["", ""]
+        css = "fpts" if fantasy else ("first" if first else "more")
+        rows.append((lead + [escape(stat), report._fmt(raw["player_avg"]), actual, versus], css))
+    headers = ["Player", "Role", "Stat", "Pre-game avg", "Actual", "vs avg"]
+    st.markdown(table_html(headers, rows, numeric_from=3, css="results"), unsafe_allow_html=True)
+
+
+# ---------- scheme (coverage) matchups, Phase 7: context only ----------
+
+def label_pill(text, kind, tooltip=None):
+    """Gray `info` pill (ROOKIE, LIMITED DATA) or orange `flagged` pill (coach flags)."""
+    title = f' title="{escape(tooltip)}"' if tooltip else ""
+    return f'<span class="pill {kind}"{title}>{escape(text)}</span>'
+
+
+def mix_bars_html(rows):
+    """Mix as block rows: label · gray bar (width = share) · %. Every % printed.
+    `rows` = [(label, share)], e.g. report.mix_rows(mix) or report.box_mix_rows(box_mix)."""
+    html = []
+    for label, share in rows:
+        html.append(f'<div class="mix-row"><span class="mix-label">{escape(label)}</span>'
+                    f'<span class="mix-track"><span class="mix-fill" style="width:{share * 100:.1f}%">'
+                    f'</span></span><span class="mix-pct">{share * 100:.0f}%</span></div>')
+    return f'<div class="mix">{"".join(html)}</div>'
+
+
+def defense_card(profile, opponent):
+    """One defense's scheme profile card (caller + flags, coverage mix + source, pass rush,
+    box mix vs runs + source)."""
+    with st.container(border=True):
+        st.markdown(f"**{profile['team']} defense vs {opponent} offense**")
+        tooltip = f"Previous caller: {profile['previous_caller'] or 'unknown'}"
+        pills = " ".join(label_pill(flag, "flagged", tooltip) for flag in profile["flags"])
+        st.markdown(f"Play-caller: {escape(profile['caller'] or 'unknown')} {pills}",
+                    unsafe_allow_html=True)
+        st.markdown("**Coverage mix**")
+        st.caption(f"Mix from: {profile['source']}")
+        if profile["mix"].height:
+            st.markdown(mix_bars_html(report.mix_rows(profile["mix"])), unsafe_allow_html=True)
+        else:
+            st.caption("No coverage mix.")
+        if profile["dropbacks"]:
+            st.markdown(
+                f"This season, wks 1–{profile['through_week']} ({profile['dropbacks']} dropbacks): "
+                f"**Blitz** {report._pct_plain(profile['blitz_pct'])} · "
+                f'<b title="Not a full pressure rate (no hurries).">Sacks + QB hits</b> '
+                f"{report._pct_plain(profile['sacks_hits_pct'])}", unsafe_allow_html=True)
+        else:
+            st.markdown("No dropbacks yet this season.")
+        box_mix = profile.get("box_mix")
+        if box_mix is not None:
+            st.markdown("**Box mix vs runs**")
+            st.caption(f"Mix from: {profile['box_source']}")
+            if box_mix.height:
+                st.markdown(mix_bars_html(report.box_mix_rows(box_mix)), unsafe_allow_html=True)
+            else:
+                st.caption("No box mix.")
+
+
+# Per-kind columns for the scheme edge tables (receiving vs coverage, rushing vs box).
+EDGE_TABLES = {
+    "coverage": {"player": "player_ypt", "league": "league_ypt", "count": "past_targets",
+                 "count_text": "tgts 23–25", "avg": report.scheme_edge_avg_row, "css": "scheme",
+                 "headers": ["Player", "Scheme edge", "His yds/tgt", "Role lg yds/tgt", "Covers"]},
+    "rush": {"player": "player_ypc", "league": "league_ypc", "count": "carries",
+             "count_text": "carries since 23", "avg": report.rush_edge_avg_row, "css": "scheme rush",
+             "headers": ["Player", "Rush edge", "His yds/carry", "RB lg yds/carry", "Covers"]},
+}
+
+
+def scheme_edge_table(edges, game_id, kind="coverage"):
+    """One offense's scheme edge rows (gray text, no green/red: context, not a verdict).
+    kind = "coverage" (receiving, yds/target) or "rush" (RB rushing vs box, yds/carry)."""
+    spec = EDGE_TABLES[kind]
+    rows = []
+    for row in edges.iter_rows(named=True):
+        href = page_href("player", link_params(player=row["player_id"], team=row["team"], game=game_id))
+        player = (f'<a href="{href}" target="_self">{escape(row["player"])}</a>'
+                  f'<span class="sub">{row["role"]} · {row[spec["count"]]} {spec["count_text"]}</span>')
+        if row["label"]:
+            cells = [label_pill(row["label"], "info"), "—", "—", "—"]
+        else:
+            text, _ = edge_parts(row["edge"])
+            cells = [f'<span class="edge flat">{text}</span>', report._fmt(row[spec["player"]]),
+                     report._fmt(row[spec["league"]]), f"{report._pct_plain(row['mix_covered'])} of mix"]
+        rows.append(([player] + cells, ""))
+    avg = spec["avg"](edges)
+    if avg is not None:
+        text, _ = edge_parts(avg["edge"])
+        rows.append(([f'Average<span class="sub">mean of {avg["players"]} players with an edge</span>',
+                      f'<span class="edge flat">{text}</span>', report._fmt(avg[spec["player"]]),
+                      report._fmt(avg[spec["league"]]),
+                      f"{report._pct_plain(avg['mix_covered'])} of mix"], "avg"))
+    st.markdown(table_html(spec["headers"], rows, numeric_from=1, css=spec["css"]),
+                unsafe_allow_html=True)
+
+
+def coverage_rows(splits, mix, opponent, key="coverage"):
+    """Player splits + the opponent's mix share and a y label ("COVER_3 · KC 28%"), in chart order.
+    key="box" for box splits ("Light · PIT 46%")."""
+    if not mix.height:
+        return splits.with_columns(pl.col(key).alias("label"), pl.lit(None).alias("share"))
+    rows = splits.join(mix.select(key, "share"), on=key, how="left").with_columns(
+        pl.col("share").fill_null(0.0))
+    rows = rows.with_columns(pl.format("{} · {} {}%", key, pl.lit(opponent),
+                                       (pl.col("share") * 100).round(0).cast(pl.Int64)).alias("label"))
+    return rows.sort("share", descending=True, maintain_order=True)
+
+
+def coverage_chart(rows, color, show_player, key="coverage", value="shown_ypt", league="league_ypt",
+                   unit="Yds/target"):
+    """Horizontal bars per coverage: VALID = solid team-color bar (shrunk yds/tgt, value printed),
+    FILLED = hollow dashed gray bar at the league value + "FILLED · n g"; tick = role league avg.
+    Box splits: key="box", value="shown_ypc", league="league_ypc", unit="Yds/carry"."""
+    order = rows["label"].to_list()
+    data = rows.with_columns(
+        pl.when(pl.col("valid")).then(pl.col(value).round(1).cast(pl.String))
+        .otherwise(pl.format("FILLED · {} g", "games")).alias("text"),
+        # Text starts past both the bar end and the tick, so they never overlap.
+        pl.max_horizontal(value, league).alias("text_x"))
+    # Headroom on the right so "FILLED · n g" fits on phones.
+    x_max = max(data[value].max() or 0, data[league].max() or 0) * 1.35
+    base = alt.Chart(data).encode(y=alt.Y("label:N", sort=order, title=None,
+                                          axis=alt.Axis(labelLimit=200)))
+    scale = alt.Scale(domain=[0, x_max])
+    x = alt.X(f"{value}:Q", title=unit, scale=scale)
+    text_x = alt.X("text_x:Q", scale=scale)
+    short = unit.lower().replace("target", "tgt")
+    tooltip = [alt.Tooltip(f"{key}:N"), alt.Tooltip("status:N"),
+               alt.Tooltip(f"{value}:Q", title=f"Shown {short}", format=".1f"),
+               alt.Tooltip(f"{league}:Q", title=f"Role lg {short}", format=".1f")]
+    dark = st.context.theme.type == "dark"
+    tick_color = "#E8E8E8" if dark else "#222222"
+    halo_color = "#0E1117" if dark else "#FFFFFF"  # outline so the tick shows on any bar color
+    layers = []
+    if show_player:
+        valid = base.transform_filter("datum.valid")
+        filled = base.transform_filter("!datum.valid")
+        layers += [
+            valid.mark_bar(color=color).encode(x=x, tooltip=tooltip),
+            valid.mark_text(align="left", dx=6).encode(x=text_x, text="text:N"),
+            filled.mark_bar(fillOpacity=0, stroke=NEUTRAL_GRAY, strokeDash=[4, 3], strokeWidth=1.5)
+            .encode(x=x, tooltip=tooltip),
+            filled.mark_text(align="left", dx=6, color=NEUTRAL_GRAY).encode(x=text_x, text="text:N"),
+        ]
+    league_x = alt.X(f"{league}:Q", title=unit, scale=scale)
+    layers.append(base.mark_tick(color=halo_color, thickness=6, size=24).encode(x=league_x))
+    layers.append(base.mark_tick(color=tick_color, thickness=2, size=20).encode(
+        x=league_x, tooltip=tooltip))
+    return alt.layer(*layers).properties(height=alt.Step(28)).configure_axis(
+        grid=False).configure_view(stroke=None)
+
+
+def coverage_table(splits, key="coverage", count="targets", ypt="ypt", league="league_ypt",
+                   headers=("Coverage", "G", "Tgts", "Yds/tgt", "TD rate", "Role lg yds/tgt"),
+                   css="coverage"):
+    """Raw per-coverage (or per-box) splits; the shrunk value is in the chart."""
+    rows = []
+    for row in splits.iter_rows(named=True):
+        if row["valid"]:
+            status = '<span class="sub plain">VALID</span>'
+        else:
+            status = f'<span class="sub">FILLED · {row["games"]} g</span>'
+        empty = row[count] == 0
+        rows.append(([f"{escape(row[key])}{status}", str(row["games"]), str(row[count]),
+                      "—" if empty else report._fmt(row[ypt]),
+                      "—" if empty else report._pct_plain(row["td_rate"]),
+                      report._fmt(row[league])], ""))
+    avg = report.coverage_avg_row(splits, count, ypt, league)
+    if avg is not None:
+        per = "carry" if count == "carries" else "target"
+        rows.append(([f'Average<span class="sub">per {key} / per {per}</span>',
+                      report._fmt(avg["games"]), report._fmt(avg[count]),
+                      report._fmt(avg[ypt]), report._pct_plain(avg["td_rate"]),
+                      report._fmt(avg[league])], "avg"))
+    st.markdown(table_html(list(headers), rows, numeric_from=1, css=css), unsafe_allow_html=True)
