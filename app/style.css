@@ -224,17 +224,6 @@ table.injuries td:nth-child(4)::before, table.injuries td:nth-child(5)::before {
 table.injuries td:nth-child(4), table.injuries td:nth-child(5) { color: var(--muted); }
 table.injuries td:nth-child(6)::before { content: "\A→ "; white-space: pre; }
 
-/* Game page: top grades strip (chips wrap; each chip may wrap inside on phones). */
-.gchips { display: flex; flex-wrap: wrap; gap: 0.35rem 0.6rem; font-variant-numeric: tabular-nums; }
-.gchip {
-  display: inline-block;
-  padding: 0.15rem 0.5rem;
-  border: 1px solid var(--line);
-  border-radius: 0.5rem;
-  font-size: 0.9rem;
-}
-.gchip a { color: inherit; }
-
 /* Player card head: name + role · games left, grade badges right (wraps on phones). */
 .card-head {
   display: flex;

@@ -908,27 +908,6 @@ def questionable_ids(positions):
     return ids
 
 
-def grade_chips(game_grades, positions, game_id, count=5):
-    """First `count` rows of report.grades (report order) as wrapping one-line chips:
-    [Expected] [Beats his normal] name (Q) · BUF QB1 · 268.4* pass yds."""
-    questionable = questionable_ids(positions)
-    chips = []
-    for row in game_grades.head(count).iter_rows(named=True):
-        name = player_link(row["player_name"], row["player_id"], row["team"], game_id)
-        if row["player_id"] in questionable:
-            name += Q_PILL
-        small = "*" if row.get("small_sample") else ""
-        detail = (f"{row['team']} {row['role']} · {report._fmt(row['projection'])}{small} "
-                  f"{report.stat_label(row['stat'])}")
-        if row.get("normal_note"):
-            detail += f" · n/a: {row['normal_note']}"
-        chips.append(f'<span class="gchip">{grade_badges(row, pct=False, show_note=False)} {name} '
-                     f'<span class="muted">{escape(detail)}</span></span>')
-    return f'<div class="gchips">{"".join(chips)}</div>'
-
-
-# ---------- game page: player cards + quick view ----------
-
 def card_table(raw, shown):
     """Main stat only, one row: Stat | Proj ± | Avg | Opp allows (#rank under it) | Edge."""
     rank = "n/a" if raw["def_rank"] is None else f"#{raw['def_rank']}"

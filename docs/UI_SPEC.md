@@ -69,14 +69,10 @@ give up TDs" (top 10) side by side, stacked on phones, captions through week W-1
    `report.injury_lines` + `format_injury_table` as stacked cards (name + status pill / injury ·
    practice / source · projection change), then "Game-day inactives are not in the data: nobody here is
    confirmed active." Out/Doubtful/IR/cut players appear only here.
-4. **Top grades**: label "Best expected output" (+ muted "1st badge = Expected output, 2nd = Beats his
-   normal") then the first 5 rows of `report.grades` (report order, never re-sorted) as compact chips
-   that wrap: `[A+] [B] J.Allen BUF QB1 · 268.4* pass yds` (**both** badges, no percentiles; linked
-   name, Q pill, `*` when `small_sample`; n/a badge with "· n/a: {normal_note}" at the chip's end). A
-   chip may wrap to two lines on phones (user decision 2026-12-20). `st.expander("All N grades")` holds
-   the full 5-column grades table (`# | Player | Proj | Expected | Beats his normal`, badges, percentiles,
-   "+12% vs avg", n/a badge + `normal_note`) and the bands caption. Empty grades → "No grades for this
-   game yet."
+4. **Player grades**: no top-5 strip at the top (user decision 2026-12-20). A collapsed
+   `st.expander("Player grades (N)")` holds the full 5-column grades table (`# | Player | Proj |
+   Expected | Beats his normal`, badges, percentiles, "+12% vs avg", n/a badge + `normal_note`) and the
+   bands caption; all rows show when opened. Empty grades → "No grades for this game yet."
 
 ### B. Team switch
 `st.segmented_control` (full width, `off` param): **[BUF offense vs KC D] [KC offense vs BUF D]**,
@@ -144,8 +140,7 @@ allowed · Proj is not a promise".
 ┌ ← Week slate   [BUF] 24 @ [KC] 27                               ┐
 │ Sun Dec 6 8:20 PM ET [SNF] [💨 31°F · 17 mph]                    │
 │ ▸ Injuries · BUF 1 Q · KC ⚠ no report yet                        │
-│ Best expected output: [A+] J.Allen QB1 268.4 · [A] J.Cook (Q) RB1 │
-│   81.2 · [A] T.Kelce TE1 70.2 · …        ▸ All 14 grades          │
+│ ▸ Player grades (14)                                             │
 ├ [ BUF offense vs KC D ] [ KC offense vs BUF D ] ─────────────────┤
 │ [QB] [RB•] [WR] [TE]                                             │
 │ ┌ J.Cook (Q) ⚑  RB1 · 11 (11) G         [A] [A+]  [Quick view]  ┐ │

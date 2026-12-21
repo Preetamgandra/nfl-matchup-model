@@ -6,7 +6,7 @@ import polars as pl
 import streamlit as st
 
 from components import (HEAT_CLAMP, HEAT_COLOR_BY, NEUTRAL_GRAY, PAGES, chart_team_color, context,
-                        defense_card, grade_chips, grade_row, grades_table, heatmap_rows,
+                        defense_card, grade_row, grades_table, heatmap_rows,
                         injury_label, injury_panel, last5_tab, link_params, load_report, load_teams,
                         logo_html, loser, matchup_heatmap, need_param, ordered_blocks, player_card,
                         primetime_badge, quick_view, results_table, scheme_edge_table, seed_from_url,
@@ -66,11 +66,8 @@ with st.expander(injury_label(data.injuries)):
     injury_panel(data, teams)
 
 if data.grades.height:
-    st.markdown("**Best expected output** "
-                '<span class="muted">(1st badge = Expected output, 2nd = Beats his normal)</span>',
-                unsafe_allow_html=True)
-    st.markdown(grade_chips(data.grades, data.positions, game_id), unsafe_allow_html=True)
-    with st.expander(f"All {data.grades.height} grades"):
+    # Full ranking only when opened (user, 2026-12-20: no top-5 strip at the top).
+    with st.expander(f"Player grades ({data.grades.height})"):
         grades_table(data.grades, data.positions, teams, game_id)
         st.caption("Bands within the week: A+ top 5% · A next 10% · B 20% · C 30% · D 20% · "
                    "F bottom 15%. Main yds stat only (QB pass, RB rush, WR/TE rec). "

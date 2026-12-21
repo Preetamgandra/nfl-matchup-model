@@ -88,8 +88,10 @@ def test_game_page_default_view(app):
     assert " · PIT " in injuries.label and not injuries.proto.expanded
     assert "Aaron Rodgers" in text  # PIT QB listed OUT, only in the Injuries panel
     assert "Game-day inactives" in text
-    assert "Best expected output" in text and text.count('class="gchip"') == 5
-    assert expander(app, "All ").label.endswith(" grades")
+    # No top-5 strip; the full grades table sits in a collapsed "Player grades (N)" expander.
+    assert "Best expected output" not in text and 'class="gchip"' not in text
+    grades = expander(app, "Player grades (")
+    assert grades.label.endswith(")") and not grades.proto.expanded
     assert 'table class="grid grades"' in text and "Bands within the week: A+ top 5%" in text
 
     # B/C. Default = away offense (HOU), QB: one card with the main-stat table.
