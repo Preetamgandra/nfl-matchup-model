@@ -2,7 +2,8 @@
 
     uv run streamlit run app/streamlit_app.py
 
-State lives in the URL: ?season=2026&week=13&game=<game_id>&player=<id>&team=<abbr>
+State lives in the URL: ?season=2026&week=13&game=<game_id>&off=<abbr>&pos=RB&pick=<id>
+(game page), &player=<id>&team=<abbr>&tab=splits (player page).
 Pages: app/views/slate.py, game.py, player.py. Everything shown comes from nflmodel.
 """
 
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from components import PAGES, current_season_and_week, load_schedule
+from components import PAGES, current_season_and_week, load_schedule, save_param, seed_from_url
 
 APP_DIR = Path(__file__).parent
 FIRST_SEASON = 2016
@@ -18,28 +19,6 @@ FIRST_SEASON = 2016
 st.set_page_config(page_title="NFL Matchup Model", page_icon="🏈", layout="wide",
                    initial_sidebar_state="auto")  # auto = collapsed on narrow screens
 st.html(f"<style>{(APP_DIR / 'style.css').read_text()}</style>")  # all custom CSS, once per run
-
-
-def save_param(key):
-    """Widget on_change: write the new value to the URL before the rerun reads it."""
-    # The value can be missing when Streamlit dropped widget state (e.g. a run cut short by
-    # another click): skip, the rerun re-seeds it from the URL via seed_from_url.
-    value = st.session_state.get(key)
-    if value is not None:
-        st.query_params[key] = str(value)
-
-
-def seed_from_url(key, valid, default, cast=str):
-    """Set the widget's value from the URL (if valid), else keep it, else default."""
-    try:
-        value = cast(st.query_params.get(key))
-    except (TypeError, ValueError):
-        value = None
-    if value not in valid:
-        value = st.session_state.get(key)
-    if value not in valid:
-        value = default
-    st.session_state[key] = value
 
 
 current_season, current_week = current_season_and_week()

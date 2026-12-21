@@ -209,10 +209,11 @@ def real_team_games():
     snap counts: nflverse publishes them a day or so after player stats."""
     from nflmodel import ingest
 
-    snap_weeks = ingest.load_snap_counts()["week"].max()
+    # Games, not weeks: on game days a week has some games with snaps and some without.
+    snap_games = ingest.load_snap_counts()["game_id"].unique().to_list()
     played = ingest.load_schedules().filter(
         pl.col("game_type") == "REG", pl.col("home_score").is_not_null(),
-        pl.col("week") <= snap_weeks,
+        pl.col("game_id").is_in(snap_games),
     )
     return played.height * 2
 

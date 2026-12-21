@@ -11,7 +11,8 @@ import nflreadpy
 import polars as pl
 import streamlit as st
 
-from nflmodel import defense, grades, ingest, matchups, primetime, projection, report, tds, weather
+from nflmodel import (defense, grades, ingest, matchups, primetime, projection, report, scheme, tds,
+                      weather)
 
 PAGES = {"slate": "views/slate.py", "game": "views/game.py", "player": "views/player.py"}
 NEUTRAL_GRAY = "#9AA0A6"  # defense bars; readable on light and dark backgrounds
@@ -84,6 +85,30 @@ def current_season_and_week():
 
 
 # ---------- shared state (sidebar controls live in streamlit_app.py) ----------
+
+def save_param(key):
+    """Widget on_change: write the new value to the URL before the rerun reads it."""
+    # The value can be missing when Streamlit dropped widget state (e.g. a run cut short by
+    # another click, or a segmented control clicked off): skip, the rerun re-seeds it from
+    # the URL via seed_from_url.
+    value = st.session_state.get(key)
+    if value is not None:
+        st.query_params[key] = str(value)
+
+
+def seed_from_url(key, valid, default, cast=str):
+    """Set the widget's value from the URL (if valid), else keep it, else default."""
+    try:
+        value = cast(st.query_params.get(key))
+    except (TypeError, ValueError):
+        value = None
+    if value not in valid:
+        value = st.session_state.get(key)
+    if value not in valid:
+        value = default
+    st.session_state[key] = value
+    return value
+
 
 def context():
     """(season, week) from the sidebar controls."""
@@ -292,7 +317,9 @@ Q_PILL = ' <span class="pill questionable">Q</span>'
 
 def player_link(name, player_id, team, game_id=None):
     """Link to the player page (the game, if any, says which projection to show)."""
-    params = {"player": player_id, "team": team} | ({"game": game_id} if game_id else {})
+    params = {"player": player_id, "team": team}
+    if game_id:  # the player page's back link returns to the same game view
+        params |= {"game": game_id} | view_params()
     href = page_href("player", link_params(**params))
     return f'<a href="{href}" target="_self">{escape(name)}</a>'
 
@@ -331,8 +358,32 @@ def grade_badge(grade, pct, tooltip, note=None):
     if grade is None:
         reason = escape(note or "No season avg to compare (avg is 0).")
         return f'<span class="grade na" title="{reason}">n/a</span>'
-    return (f'<span class="grade grade-{GRADE_CSS[grade]}" title="{escape(tooltip)}">{grade}</span>'
-            f' <span class="muted">({pct:.0f})</span>')
+    badge = f'<span class="grade grade-{GRADE_CSS[grade]}" title="{escape(tooltip)}">{grade}</span>'
+    if pct is None:
+        return badge
+    return badge + f' <span class="muted">({pct:.0f})</span>'
+
+
+def grade_badges(row, pct=True, labels=False, show_note=True):
+    """Expected + Beats-his-normal badges for one report.grades row; the n/a reason is
+    printed after the badge (tooltips don't work on touch)."""
+    note = row.get("normal_note")
+    expected = grade_badge(row["expected_grade"], row["expected_pct"] if pct else None,
+                           EXPECTED_TIP.format(role=row["role"]))
+    normal = grade_badge(row["normal_grade"], row["normal_pct"] if pct else None, NORMAL_TIP, note)
+    if note and show_note:
+        normal += f' <span class="muted">({escape(note)})</span>'
+    if labels:
+        return f"Expected {expected} · Beats his normal {normal}"
+    return f"{expected} {normal}"
+
+
+def grade_row(game_grades, player_id):
+    """His report.grades row, or None (not graded: backup, or no grades)."""
+    if not game_grades.height:
+        return None
+    found = game_grades.filter(pl.col("player_id") == player_id)
+    return found.row(0, named=True) if found.height else None
 
 
 EXPECTED_TIP = "His projection ranked among all {role}s this week."
@@ -380,7 +431,7 @@ def grades_table(game_grades, positions, teams, game_id):
 
 # ---------- matchup grid ----------
 
-GRID_HEADERS = ["Player", "Stat", "Avg", "Proj ±", "Opp allows", "Rank", "Edge"]
+GRID_HEADERS = ["Stat", "Avg", "Proj ±", "Opp allows", "Rank", "Edge"]
 DETAIL_COLUMNS = {"Stat": "Stat", "Avg": "Avg", "Proj": "Proj", "±": "±", "Method": "Method",
                   "Opp allows": "Opp allows", "Opp rank": "Rank", "Lg avg": "Lg avg",
                   "Plyr vs lg": "Plyr vs lg", "Opp vs lg": "Opp vs lg"}
@@ -416,72 +467,46 @@ def stat_cells(raw, shown):
             edge_html(raw["defense_vs_league"])]
 
 
-def grid_rows(block, game_id, team):
-    """Table rows for one player block: one row per key stat for his position.
-    Player cell (name + muted role line) and G only on the first row."""
-    first = block["raw"][0]
-    backup = first["if_sits"] is not None
-    name = player_link(first["player"], first["player_id"], team, game_id)
-    if backup:
-        name = f"↳ if {escape(first['if_sits'])} sits: {name} ({escape(first['role'])})"
-    if first["status"] == "Q":
-        name += Q_PILL
-    if first["small_sample"]:
-        name += SMALL_FLAG
-    games = block["shown"][0]["G (in role)"]  # "4 (4 as QB1)"
-    name += sub(escape(f"{first['role']} · {games} G" if not backup else f"{games} G"))
-    by_stat = {raw["stat"]: (raw, shown) for raw, shown in zip(block["raw"], block["shown"])}
-    stats = [s for s in report.KEY_STATS[report.role_group(first["role"])] if s in by_stat]
-    row_css = "backup" if backup else ""
-    rows = []
-    for i, stat in enumerate(stats):
-        raw, shown = by_stat[stat]
-        lead = [name] if i == 0 else [""]
-        rows.append((lead + stat_cells(raw, shown), f"{'first' if i == 0 else 'more'} {row_css}"))
-    return rows
+def by_stat(block):
+    """stat -> (raw row, formatted row) for one player block."""
+    return {raw["stat"]: (raw, shown) for raw, shown in zip(block["raw"], block["shown"])}
 
 
-def detail_expander(block):
-    raw = block["raw"][0]
-    label = f"All {raw['role']} stats — {raw['player']}"
-    if raw["if_sits"] is not None:
-        label += f" (if {raw['if_sits']} sits)"
-    with st.expander(label):
-        detail = pl.DataFrame(block["shown"]).select(list(DETAIL_COLUMNS)).rename(DETAIL_COLUMNS)
-        right = {col: st.column_config.TextColumn(col, alignment="right")
-                 for col in detail.columns if col not in ("Stat", "Method")}
-        st.dataframe(detail, hide_index=True, column_config=right)
+def detail_table(block):
+    """Every ROLE_STATS row for one player block (dataframe, scrolls)."""
+    detail = pl.DataFrame(block["shown"]).select(list(DETAIL_COLUMNS)).rename(DETAIL_COLUMNS)
+    right = {col: st.column_config.TextColumn(col, alignment="right")
+             for col in detail.columns if col not in ("Stat", "Method")}
+    st.dataframe(detail, hide_index=True, column_config=right)
 
 
-def team_grid(table, game_id, team):
-    """One HTML table per team per position tab ('if he sits' rows under their Q player),
-    then one expander per player with every stat for his role."""
+def ordered_blocks(table):
+    """Player blocks with each Q holder's 'if he sits' backups right after him
+    (backups whose Q player is in another position go last). [(block, backups)]."""
     blocks = player_blocks(table)
     main = [b for b in blocks if b["raw"][0]["if_sits"] is None]
     backups = [b for b in blocks if b["raw"][0]["if_sits"] is not None]
     ordered = []
+    used = []
     for block in main:
-        ordered.append(block)
-        ordered += [b for b in backups if b["raw"][0]["if_sits"] == block["raw"][0]["player"]]
-    ordered += [b for b in backups if all(b is not o for o in ordered)]  # Q player is in another tab
-    rows = []
-    for block in ordered:
-        rows += grid_rows(block, game_id, team)
-    st.markdown(table_html(GRID_HEADERS, rows, numeric_from=2, css="matchup"), unsafe_allow_html=True)
-    for block in ordered:
-        detail_expander(block)
+        mine = [b for b in backups if b["raw"][0]["if_sits"] == block["raw"][0]["player"]]
+        used += mine
+        ordered.append((block, mine))
+    ordered += [(b, []) for b in backups if all(b is not u for u in used)]
+    return ordered
 
 
 # ---------- defense: last 5 games ----------
 
-def last5_section(info, defense_team, group):
+def last5_section(info, defense_team, group, roles=None):
     """One role group of one defense's last games: per role a heading + summary chip on the
-    main stat, then Wk | Player | key stats with avg / league / vs league footer rows."""
+    main stat, then Wk | Player | key stats with avg / league / vs league footer rows.
+    `roles` limits it to some roles (the quick view shows his role only)."""
     games, summary = info["games"], info["summary"]
     total = games["week"].n_unique()
     stats = report.KEY_STATS[group]
     main_stat = grades.MAIN_STAT[group]
-    for role in report.POSITION_GROUPS[group]:
+    for role in roles or report.POSITION_GROUPS[group]:
         role_games = games.filter(pl.col("role") == role)
         role_summary = summary.filter(pl.col("role") == role)
         if role_summary.height == 0:
@@ -546,7 +571,8 @@ def heatmap_rows(positions):
         if row["small_sample"]:
             label += " ⚑"
         out.append({
-            "group": report.role_group(row["role"]), "player": label, "order": order,
+            "group": report.role_group(row["role"]), "team": row["team"], "player": label,
+            "order": order,
             "stat": HEAT_STATS[row["stat"]], "stat_name": report.stat_label(row["stat"]),
             "stat_order": list(HEAT_STATS).index(row["stat"]), "avg": row["player_avg"],
             "avg_text": report._fmt(row["player_avg"]), "proj": row.get("projection"),
@@ -780,3 +806,376 @@ def coverage_table(splits, key="coverage", count="targets", ypt="ypt", league="l
                       report._fmt(avg[ypt]), report._pct_plain(avg["td_rate"]),
                       report._fmt(avg[league])], "avg"))
     st.markdown(table_html(list(headers), rows, numeric_from=1, css=css), unsafe_allow_html=True)
+
+
+# ---------- game page: view state (off / pos / pick in the URL) ----------
+
+VIEW_KEYS = ("off", "pos", "pick")
+
+
+def view_params():
+    """The game page's current off/pos/pick (from the URL), for links that come back to it."""
+    return {key: st.query_params[key] for key in VIEW_KEYS if st.query_params.get(key)}
+
+
+def switch_view(key):
+    """on_change for the offense / position switches: save it and close the quick view.
+
+    One URL write (from_dict), so it is one browser history entry and Back undoes it.
+    Clicking the already-selected option deselects it (value None): change nothing."""
+    value = st.session_state.get(key)
+    if value is None:
+        return
+    params = {name: st.query_params[name] for name in st.query_params if name != "pick"}
+    params[key] = str(value)
+    st.query_params.from_dict(params)
+
+
+def toggle_pick(player_id):
+    """Quick view button: open this player's quick view, or close it if it is open."""
+    if st.query_params.get("pick") == player_id:
+        del st.query_params["pick"]
+    else:
+        st.query_params["pick"] = player_id
+
+
+# ---------- game page: at a glance ----------
+
+STATUS_ORDER = {"OUT": "Out", "DOUBTFUL": "Doubtful", "QUESTIONABLE": "Q"}
+
+
+def injury_label(injuries):
+    """'Injuries · BUF 1 Out · KC ⚠ no report yet' (never implies a team is healthy)."""
+    parts = []
+    for team, info in injuries.items():
+        if info["message"]:
+            # Practice entries but no Out/Doubtful/Q yet is not the same as no report at all.
+            no_status = "no game designations" in info["message"]
+            parts.append(f"{team} ⚠ {'no designations yet' if no_status else 'no report yet'}")
+            continue
+        statuses = [row["status"] for row in info["rows"]]
+        if not statuses:
+            parts.append(f"{team} none listed")
+            continue
+        order = list(STATUS_ORDER) + sorted(set(statuses) - set(STATUS_ORDER))
+        counts = [f"{statuses.count(s)} {STATUS_ORDER.get(s, s.title())}" for s in order if s in statuses]
+        parts.append(f"{team} {', '.join(counts)}")
+    if not parts:
+        return "Injuries · no report data"
+    return "Injuries · " + " · ".join(parts)
+
+
+def injury_panel(data, teams):
+    """Inside the Injuries expander: per team the data warning, then one card per player
+    (name + status pill / injury · practice · source / projection change)."""
+    messages, _ = report.injury_lines(data)
+    if not data.injuries:
+        st.caption("No injury data for this game.")
+    for team, info in data.injuries.items():
+        st.markdown(logo_html(team, teams, 20), unsafe_allow_html=True)
+        if info["message"]:
+            st.warning(info["message"], icon="⚠️")
+        rows = info["rows"]
+        if not rows:
+            if not info["message"]:
+                line = next((m for m in messages if m.startswith(f"- {team}:")), None)
+                st.caption(line[2:] if line else "Nobody listed on the report.")
+            continue
+        shown = report.format_injury_table(rows)
+        table_rows = []
+        for row, text in zip(rows, shown.iter_rows(named=True)):
+            table_rows.append(([
+                escape(f"{text['Player']} {text['Pos']}"), pill_html(row["status"]),
+                escape(text["Injury"] or "—"), escape(text["Practice (latest)"] or "—"),
+                escape(text["Source"]), escape(text["Projection change"] or "—"),
+            ], ""))
+        headers = ["Player", "Status", "Injury", "Practice", "Source", "Projection change"]
+        st.markdown(table_html(headers, table_rows, numeric_from=99, css="wrap injuries"),
+                    unsafe_allow_html=True)
+    st.caption("Game-day inactives are not in the data: nobody here is confirmed active.")
+
+
+def questionable_ids(positions):
+    """Player ids of projected holders marked Q."""
+    ids = set()
+    for table in positions.values():
+        if table.height:
+            q = table.filter(pl.col("if_sits").is_null(), pl.col("status") == "Q")
+            ids |= set(q["player_id"].to_list())
+    return ids
+
+
+def grade_chips(game_grades, positions, game_id, count=5):
+    """First `count` rows of report.grades (report order) as wrapping one-line chips:
+    [Expected] [Beats his normal] name (Q) · BUF QB1 · 268.4* pass yds."""
+    questionable = questionable_ids(positions)
+    chips = []
+    for row in game_grades.head(count).iter_rows(named=True):
+        name = player_link(row["player_name"], row["player_id"], row["team"], game_id)
+        if row["player_id"] in questionable:
+            name += Q_PILL
+        small = "*" if row.get("small_sample") else ""
+        detail = (f"{row['team']} {row['role']} · {report._fmt(row['projection'])}{small} "
+                  f"{report.stat_label(row['stat'])}")
+        if row.get("normal_note"):
+            detail += f" · n/a: {row['normal_note']}"
+        chips.append(f'<span class="gchip">{grade_badges(row, pct=False, show_note=False)} {name} '
+                     f'<span class="muted">{escape(detail)}</span></span>')
+    return f'<div class="gchips">{"".join(chips)}</div>'
+
+
+# ---------- game page: player cards + quick view ----------
+
+def card_table(raw, shown):
+    """Main stat only, one row: Stat | Proj ± | Avg | Opp allows (#rank under it) | Edge."""
+    rank = "n/a" if raw["def_rank"] is None else f"#{raw['def_rank']}"
+    cells = [escape(shown["Stat"]), proj_cell(raw), avg_text(raw), shown["Opp allows"] + sub(rank),
+             edge_html(raw["defense_vs_league"])]
+    return table_html(["Stat", "Proj ±", "Avg", "Opp allows", "Edge"], [(cells, "")],
+                      numeric_from=1, css="card")
+
+
+def more_stats(block):
+    """'More stats' expander: the other key stats (grid columns), then every role stat."""
+    stats = by_stat(block)
+    group = report.role_group(block["raw"][0]["role"])
+    main = grades.MAIN_STAT[group]
+    with st.expander("More stats"):
+        rows = [(stat_cells(*stats[s]), "") for s in report.KEY_STATS[group] if s in stats and s != main]
+        if rows:
+            st.markdown(table_html(GRID_HEADERS, rows, numeric_from=1, css="matchup"),
+                        unsafe_allow_html=True)
+        detail_table(block)
+
+
+def card_head_html(block, game_id, team, graded=None):
+    """Card line 1: linked name, Q pill, ⚑, muted role · games; grade badges when graded."""
+    first = block["raw"][0]
+    backup = first["if_sits"] is not None
+    name = player_link(first["player"], first["player_id"], team, game_id)
+    if backup:
+        name = f"↳ if {escape(first['if_sits'])} sits: {name} ({escape(first['role'])})"
+    if first["status"] == "Q":
+        name += Q_PILL
+    if first["small_sample"]:
+        name += SMALL_FLAG
+    games = block["shown"][0]["G (in role)"]  # "4 (4 as QB1)"
+    meta = f"{games} G" if backup else f"{first['role']} · {games} G"
+    html = f'<span class="who"><b>{name}</b> <span class="muted">{escape(meta)}</span></span>'
+    if graded is not None:
+        html += f'<span class="card-grades">{grade_badges(graded)}</span>'
+    return html
+
+
+def player_card(block, game_id, team, teams, graded, is_open):
+    """One projected holder (or an 'if he sits' backup: slim and muted, ungraded) as a
+    bordered card: head + Quick view button, main-stat table, More stats."""
+    first = block["raw"][0]
+    backup = first["if_sits"] is not None
+    key = f"{team}_{first['role']}_{first['player_id']}_{'b' if backup else 'h'}"
+    kind = "backup" if backup else "holder"
+    with st.container(border=True, key=f"card_{kind}_{'open_' if is_open else ''}{key}"):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            accent = f' open" style="{accent_vars(team, teams)}' if is_open else ""
+            st.markdown(f'<div class="card-head{accent}">{card_head_html(block, game_id, team, graded)}</div>',
+                        unsafe_allow_html=True, width="stretch")
+            st.button("✕ Close" if is_open else "Quick view", key=f"qv_{key}", on_click=toggle_pick,
+                      args=(first["player_id"],), type="tertiary" if backup else "secondary")
+        raw, shown = by_stat(block)[grades.MAIN_STAT[report.role_group(first["role"])]]
+        st.markdown(card_table(raw, shown), unsafe_allow_html=True)
+        more_stats(block)
+
+
+def vs_defense_html(block):
+    """'vs KC defense: KC allows 92.1 rush yds per game to RB1s (rank 28) ▲ +24% ...'"""
+    first = block["raw"][0]
+    role, opponent = first["role"], first["opponent"]
+    main, _ = by_stat(block)[grades.MAIN_STAT[report.role_group(role)]]
+    rank = "n/a" if main["def_rank"] is None else f"#{main['def_rank']}"
+    proj = ""
+    if main["projection"] is not None:
+        miss = f" {report._miss_text(main)}" if main["typical_miss"] is not None else ""
+        proj = f"; proj {report._proj_text(main)}{miss}"
+    sits = f" if {escape(first['if_sits'])} sits" if first["if_sits"] else ""
+    return (f"<b>vs {opponent} defense{sits}</b>: {opponent} allows {report._fmt(main['def_allowed'])} "
+            f"{report.stat_label(main['stat'])} per game to {role}s (rank {rank}) "
+            f"{edge_html(main['defense_vs_league'])} vs league avg {report._fmt(main['league_avg'])}. "
+            f"He averages {report._fmt(main['player_avg'])}{proj}.")
+
+
+def projection_chips(block):
+    """Projection per key stat: '81.2 ±24.1 rush yds · formula' chips."""
+    stats = by_stat(block)
+    group = report.role_group(block["raw"][0]["role"])
+    chips = []
+    for stat in report.KEY_STATS[group]:
+        if stat not in stats or stats[stat][0]["projection"] is None:
+            continue
+        raw = stats[stat][0]
+        text = report._proj_text(raw)
+        if raw["typical_miss"] is not None:
+            text += f" {report._miss_text(raw)}"
+        text += f" {report.stat_label(stat)}"
+        method = projection.METHOD_LABEL.get(raw["method"])
+        if method:
+            text += f" · {method}"
+        chips.append(f'<span class="chip">{escape(text)}</span>')
+    return " ".join(chips) or '<span class="muted">No projection.</span>'
+
+
+def player_header_html(block, graded):
+    """vs-defense sentence, projection chips, both grade badges (backups: ungraded)."""
+    html = f'{vs_defense_html(block)}<div class="chips">{projection_chips(block)}</div>'
+    if graded is not None:
+        html += f'<div class="card-grades">{grade_badges(graded, labels=True)}</div>'
+    elif block["raw"][0]["if_sits"]:
+        html += '<div class="muted">If he sits: not graded.</div>'
+    return html
+
+
+def last5_tab(data, defense_team, group, roles=None):
+    """'{DEF} weeks …' caption + last5_section; a caption when the defense hasn't played."""
+    info = data.defense_last5.get(defense_team)
+    if info is None or info["games"].height == 0:
+        st.caption(f"{defense_team} hasn't played yet this season.")
+        return None
+    weeks = sorted(set(info["games"]["week"].to_list()))
+    st.caption(f"{defense_team} weeks {', '.join(map(str, weeks))}")
+    last5_section(info, defense_team, group, roles)
+    return info
+
+
+def quick_view(block, data, game_id, team, season, teams, graded):
+    """Inline quick view under the picked card: header, Last 5 vs this D / Splits tabs,
+    link to the full player page."""
+    first = block["raw"][0]
+    group = report.role_group(first["role"])
+    with st.container(border=True, key="quickview"):
+        st.markdown(player_header_html(block, graded), unsafe_allow_html=True)
+        last5, splits = st.tabs(["Last 5 vs this D", "Splits"])
+        with last5:
+            last5_tab(data, first["opponent"], group, [first["role"]])
+        with splits:
+            split_rows = load_splits(season, data.through_week).filter(
+                pl.col("player_id") == first["player_id"])
+            splits_section(data, first["player_id"], group, split_rows, teams, season,
+                           data.through_week, charts=False)
+        st.page_link(PAGES["player"], label="Full page →", query_params=link_params(
+            player=first["player_id"], team=team, game=game_id, **view_params()))
+
+
+# ---------- splits (quick view: tables only; player page: charts too) ----------
+
+def splits_section(data, player_id, group, split_rows, teams, season, through_week, charts):
+    """vs box (RBs), vs coverage (RB/WR/TE), primetime vs normal. Missing data -> one
+    caption each. `data` = the game report or None (player page not opened from a game)."""
+    def heading(text):
+        if charts:
+            st.subheader(text)
+        else:
+            st.markdown(f"**{text}**")
+
+    scheme_data = data.scheme if data is not None else {}
+    # ----- vs box (RB rushing, context only): before the receiving coverage section -----
+    if group == "RB" and scheme_data:
+        heading("vs box (rushing)")
+        box_splits = scheme_data.get("rush_splits", {}).get(player_id)
+        if box_splits is None:
+            st.caption("Box splits show when opened from a game where he's a projected RB1/RB2.")
+        else:
+            rush_row = scheme_data["rush_edges"].filter(pl.col("player_id") == player_id).row(0, named=True)
+            opponent = rush_row["opponent"]
+            box_mix = scheme_data["defenses"][opponent]["box_mix"]
+            if rush_row["label"]:
+                st.markdown(label_pill(rush_row["label"], "info"), unsafe_allow_html=True)
+            if charts:
+                rows = coverage_rows(box_splits, box_mix, opponent, key="box")
+                st.altair_chart(coverage_chart(rows, chart_team_color(rush_row["team"], teams),
+                                               show_player=not rush_row["label"], key="box",
+                                               value="shown_ypc", league="league_ypc",
+                                               unit="Yds/carry"), width="stretch")
+                bar_text = (f"No player data ({rush_row['label']}): ticks only. " if rush_row["label"]
+                            else f"Bar = his yds/carry, shrunk toward the league avg (k = "
+                                 f"{scheme.SHRINK_K} carries); ")
+                st.caption(f"{bar_text}"
+                           f"tick = {rush_row['role']} league avg. FILLED = fewer than "
+                           f"{scheme.MIN_GAMES} games with a carry vs that box: league avg shown, not "
+                           f"his number, never in the edge. {opponent} box mix % = "
+                           f"{scheme_data['defenses'][opponent]['box_source']}. Light ≤ "
+                           f"{scheme.LIGHT_BOX_MAX} in the box, Stacked ≥ {scheme.STACKED_BOX_MIN} "
+                           "(often short yardage / goal line).")
+            if rush_row["label"] is None and rush_row["edge"] is not None:
+                edge_text, _ = edge_parts(rush_row["edge"])
+                st.caption(f"Rush edge vs {opponent}: {edge_text} (covers "
+                           f"{report._pct_plain(rush_row['mix_covered'])} of mix). Context only: "
+                           "didn't predict results in the 2026 backtest.")
+            else:
+                st.caption("Context only: the box edge didn't predict results in the 2026 backtest.")
+            coverage_table(box_splits, key="box", count="carries", ypt="ypc", league="league_ypc",
+                           headers=("Box", "G", "Carries", "Yds/carry", "TD rate", "RB lg yds/carry"),
+                           css="coverage box")
+
+    # ----- vs coverage (2023-2025, context only) -----
+    if group in ("RB", "WR", "TE") and (data is None or scheme_data):
+        heading("vs coverage (2023–2025)")
+        coverage_splits = scheme_data.get("splits", {}).get(player_id) if scheme_data else None
+        if coverage_splits is None:
+            st.caption("Coverage splits show when opened from a game where he's a projected "
+                       "RB/WR/TE holder.")
+        else:
+            edge_row = scheme_data["edges"].filter(pl.col("player_id") == player_id).row(0, named=True)
+            opponent = edge_row["opponent"]
+            mix = scheme_data["defenses"][opponent]["mix"]
+            if edge_row["label"]:
+                st.markdown(label_pill(edge_row["label"], "info"), unsafe_allow_html=True)
+            if charts:
+                rows = coverage_rows(coverage_splits, mix, opponent)
+                st.altair_chart(coverage_chart(rows, chart_team_color(edge_row["team"], teams),
+                                               show_player=not edge_row["label"]), width="stretch")
+                source = scheme_data["defenses"][opponent]["source"]
+                unsplit = report._pct_plain(report.unsplit_share(mix)) if mix.height else "n/a"
+                bar_text = (f"No player data ({edge_row['label']}): ticks only. " if edge_row["label"]
+                            else f"Bar = his yds/target, shrunk toward the league avg (k = "
+                                 f"{scheme.SHRINK_K} targets); ")
+                st.caption(f"{bar_text}"
+                           f"tick = {edge_row['role']} league avg. FILLED = fewer than "
+                           f"{scheme.MIN_GAMES} games with a target vs that coverage: league avg "
+                           f"shown, not his number, never in the edge. {opponent} mix % = {source}. "
+                           f"COMBO/BLOWN/COVER_9 are not split ({unsplit} of {opponent}'s mix).")
+            if edge_row["label"] is None and edge_row["edge"] is not None:
+                edge_text, _ = edge_parts(edge_row["edge"])
+                st.caption(f"Scheme edge vs {opponent}: {edge_text} (covers "
+                           f"{report._pct_plain(edge_row['mix_covered'])} of mix). Context only: "
+                           "didn't predict results in the 2026 backtest.")
+            else:
+                st.caption("Context only: the coverage edge didn't predict results in the 2026 "
+                           "backtest.")
+            coverage_table(coverage_splits)
+
+    # ----- primetime vs normal -----
+    title = "Primetime vs normal"
+    if data is not None:
+        if data.header["is_primetime"]:
+            title += f" · this game is {data.header['slot_code']}"
+        else:
+            title += " · reference only (regular slot)"
+    heading(title)
+    if split_rows.height == 0:
+        st.caption("No games in the split window.")
+        return
+    split = split_rows.row(0, named=True)
+    stats = report.KEY_STATS.get(group) or report.KEY_STATS.get(
+        report.role_group(split["position"] or ""), [])
+    prime_g, normal_g = split["games_prime"] or 0, split["games_normal"] or 0
+    rows = []
+    for stat in stats:
+        rows.append(([report.stat_label(stat), f"{report._fmt(split[f'{stat}_prime'])} ({prime_g})",
+                      f"{report._fmt(split[f'{stat}_normal'])} ({normal_g})",
+                      report._pct(split[f"{stat}_diff"])], ""))
+    st.markdown(table_html(["Stat", "Prime (G)", "Normal (G)", "Diff"], rows, numeric_from=1,
+                           css="splits"), unsafe_allow_html=True)
+    if prime_g < report.SMALL or normal_g < report.SMALL:
+        st.markdown(f"{SMALL_FLAG} small sample (fewer than {report.SMALL} games on a side)",
+                    unsafe_allow_html=True)
+    st.caption(f"Last 3 REG seasons, all his teams in the window (a traded player's normal avg can "
+               f"be mostly another team). Per game, through {season} week {through_week}.")

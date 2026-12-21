@@ -187,7 +187,7 @@ table.grid .sub img { vertical-align: -2px; }
    detail stats live in expanders. Injuries stack as one card per row. */
 @media (max-width: 640px) {
   table.grid th, table.grid td { padding-left: 0.2rem; padding-right: 0.2rem; }
-  table.matchup, table.grades, table.last5, table.scheme, table.coverage, table.results,
+  table.card, table.matchup, table.grades, table.last5, table.scheme, table.coverage, table.results,
   table.splits, table.vsdef, table.gamelog { font-size: 0.8rem; }
   /* Headers and label columns wrap so the verdict columns stay on screen. */
   table.grid th { white-space: normal; }
@@ -195,28 +195,68 @@ table.grid .sub img { vertical-align: -2px; }
   table.matchup td:nth-child(2), table.grades td:nth-child(5), table.results td:first-child,
   table.vsdef td:first-child { white-space: normal; }
   table.matchup td:first-child, table.grades td:nth-child(2), table.last5 td:nth-child(2),
-  table.scheme td:first-child, table.coverage td:first-child, table.results td:first-child,
+  table.card td:first-child, table.scheme td:first-child, table.coverage td:first-child,
+  table.results td:first-child,
   table.splits td:first-child, table.vsdef td:first-child {
     white-space: normal; min-width: 4rem;
   }
   /* TD board: every cell may wrap. */
   table.tdboard { font-size: 0.8rem; }
   table.tdboard td { white-space: normal; }
-  /* Injuries: name + pill / injury · practice · source / projection change. */
-  table.injuries thead { display: none; }
-  table.injuries, table.injuries tbody, table.injuries tr { display: block; }
-  table.injuries tr { padding: 0.4rem 0; border-bottom: 1px solid var(--line); }
-  table.injuries td { display: inline; border: none; padding: 0; white-space: normal; min-width: 0; }
-  table.injuries td:nth-child(1) { font-weight: 600; margin-right: 0.4rem; }
-  table.injuries td:nth-child(3)::before { content: "\A"; white-space: pre; }
-  table.injuries td:nth-child(4)::before, table.injuries td:nth-child(5)::before {
-    content: " · "; color: var(--muted);
-  }
-  table.injuries td:nth-child(4), table.injuries td:nth-child(5) { color: var(--muted); }
-  table.injuries td:nth-child(6)::before { content: "\A→ "; white-space: pre; }
 }
 
 /* Final games: winner normal + bold score, loser dimmed. */
 .team.lost, .score.lost { opacity: 0.45; }
 .score { font-size: 1.4rem; font-weight: 700; margin: 0 0.4rem; font-variant-numeric: tabular-nums; }
 .score.lost { font-weight: 500; }
+
+/* Injuries (inside the Injuries expander): one stacked card per player at every width:
+   name + pill / injury · practice · source / projection change. */
+table.injuries thead { display: none; }
+table.injuries, table.injuries tbody, table.injuries tr { display: block; }
+table.injuries tr { padding: 0.4rem 0; border-bottom: 1px solid var(--line); }
+table.injuries td { display: inline; border: none; padding: 0; white-space: normal; min-width: 0; }
+table.injuries td:nth-child(1) { font-weight: 600; margin-right: 0.4rem; }
+table.injuries td:nth-child(3)::before { content: "\A"; white-space: pre; }
+table.injuries td:nth-child(4)::before, table.injuries td:nth-child(5)::before {
+  content: " · "; color: var(--muted);
+}
+table.injuries td:nth-child(4), table.injuries td:nth-child(5) { color: var(--muted); }
+table.injuries td:nth-child(6)::before { content: "\A→ "; white-space: pre; }
+
+/* Game page: top grades strip (chips wrap; each chip may wrap inside on phones). */
+.gchips { display: flex; flex-wrap: wrap; gap: 0.35rem 0.6rem; font-variant-numeric: tabular-nums; }
+.gchip {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  font-size: 0.9rem;
+}
+.gchip a { color: inherit; }
+
+/* Player card head: name + role · games left, grade badges right (wraps on phones). */
+.card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.2rem 0.75rem;
+}
+.card-head a { color: inherit; }
+.card-head.open { border-left: 4px solid var(--c-light); padding-left: 0.5rem; }
+@media (prefers-color-scheme: dark) {
+  .card-head.open { border-left-color: var(--c-dark); }
+}
+.card-grades { white-space: normal; }
+/* "If he sits" backup cards: slim and muted. */
+[class*="st-key-card_backup"] { padding-top: 0.4rem; padding-bottom: 0.4rem; }
+[class*="st-key-card_backup"] .card-head, [class*="st-key-card_backup"] table.grid td {
+  color: var(--muted);
+}
+table.card { width: auto; margin-bottom: 0; }
+@media (min-width: 641px) {
+  table.card th, table.card td { padding-right: 1rem; }
+}
+.chips { margin-top: 0.4rem; line-height: 1.9; }
+.chips .chip { margin: 0 0.3rem 0 0; }

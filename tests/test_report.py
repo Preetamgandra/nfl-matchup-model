@@ -252,10 +252,11 @@ def test_toy_report_has_every_section():
 # ---------- real cache (no network) ----------
 
 def upcoming_game_id():
-    """First unplayed REG game of the current season (skip the test if the season is over)."""
+    """First unplayed outdoor REG game of the current season (skip if none). Outdoor, so the
+    faked forecast shows up (an indoor game has no weather numbers)."""
     schedules = ingest.load_schedules()
     upcoming = schedules.filter(pl.col("game_type") == "REG", pl.col("home_score").is_null(),
-                                pl.col("week") > 1)
+                                pl.col("week") > 1, pl.col("roof").is_in(["outdoors", "open"]))
     if upcoming.height == 0:
         pytest.skip("no upcoming REG game")
     return upcoming.sort("gameday", "gametime")["game_id"][0]

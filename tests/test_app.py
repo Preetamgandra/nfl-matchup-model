@@ -65,72 +65,166 @@ def test_slate_shows_td_board(app):
     assert "top TD role vs" in text  # at least one 🎯 signal this week
 
 
-def test_game_page_shows_every_section(app):
-    app.query_params["game"] = GAME_ID
+def open_game(app, **params):
+    app.query_params.update({"game": GAME_ID} | params)
     app.run().switch_page("views/game.py")
     app.run()
     assert not app.exception
-    text = all_text(app)
+    return all_text(app)
 
-    assert "HOU @ PIT — 2026 Week 13" in text
-    assert "Sun Dec 6, 8:20 PM ET" in text
-    # Weather chip: the (fake) forecast before kickoff; recorded numbers (or none) once final.
+
+def expander(app, prefix):
+    found = [e for e in app.expander if e.label.startswith(prefix)]
+    assert found, prefix
+    return found[0]
+
+
+def test_game_page_default_view(app):
+    text = open_game(app)
+    # A. At a glance: title row, one line (kickoff, badge, weather chip, final score).
+    assert "Sun Dec 6, 8:20 PM ET" in text and "SNF" in text
     assert "40°F · 5 mph" in text or "Final:" in text
-    if "Final:" in text:
-        assert "Results vs model" in text and 'table class="grid results"' in text
-    assert "Injuries" in text and "PIT — " in "\n".join(e.label for e in app.expander)
+    injuries = expander(app, "Injuries · HOU ")
+    assert " · PIT " in injuries.label and not injuries.proto.expanded
     assert "Aaron Rodgers" in text  # PIT QB listed OUT, only in the Injuries panel
+    assert "Game-day inactives" in text
+    assert "Best expected output" in text and text.count('class="gchip"') == 5
+    assert expander(app, "All ").label.endswith(" grades")
+    assert 'table class="grid grades"' in text and "Bands within the week: A+ top 5%" in text
 
-    tab_labels = [tab.label for tab in app.tabs]
-    groups = list(report.POSITION_GROUPS)
-    assert tab_labels[-8:] == groups * 2  # matchup grid + defense last 5 (results tabs first)
-    for role in ["QB1", "RB1", "RB2", "WR1", "WR2", "WR3", "TE1"]:
-        assert f'<span class="sub">{role} · ' in text, role  # role · games, under the name
-    for label in ["pass yds (gross)", "rush yds", "carries", "receptions", "rec yds"]:
-        assert f"<td class=\"\">{label}</td>" in text, label
-    assert "Proj ±" in text and 'class="sub method"' in text
-    assert "Matchup heat map" in text
+    # B/C. Default = away offense (HOU), QB: one card with the main-stat table.
+    assert [c.value for c in app.segmented_control] == ["HOU", "QB"]
+    assert text.count('table class="grid card"') == 1 and '<span class="muted">QB1 · ' in text
+    assert "pass yds (gross)" in text and "Proj ±" in text and 'class="sub method"' in text
+    assert [b.label for b in app.button] == ["Quick view"]
+    assert "Last 5 vs this D" not in [t.label for t in app.tabs]  # no quick view open
+    assert expander(app, "More stats")
+    assert "player?season=2026" in text and 'target="_self"' in text  # player links
 
-    # Grades: one ranked table, both teams' holders.
-    assert "Grades — best expected output this game" in text
-    assert 'table class="grid grades"' in text and 'class="grade grade-' in text
-    assert "Bands within the week: A+ top 5%" in text
-    # Defense last 5: control, weeks line, role tables with avg/league footer rows.
-    assert "What each defense allowed (last 5 games)" in text
-    assert "PIT weeks " in text  # default = home defense
-    assert 'table class="grid last5"' in text and "League avg" in text and "vs league" in text
-    assert "QB1 vs PIT" in text and "-game avg " in text
-    assert '<span class="sub">for ' in text and '<span class="sub">vs ' not in text  # his own team
-    assert "All stats" in [e.label for e in app.expander]
-    assert text.index("Grades — best") < text.index("Matchup heat map") < text.index(
-        "What each defense allowed")
+    # Final game: Results vs model is listed first among the sections and expanded.
+    if "Final:" in text:
+        results = expander(app, "Results vs model")
+        assert results.proto.expanded and 'table class="grid results"' in text
+    for prefix in ["What PIT allowed to QBs · last 5", "Team vs team · HOU offense vs PIT D",
+                   "Scheme: coverage + box", "Notes · "]:
+        assert not expander(app, prefix).proto.expanded, prefix
+    assert 'table class="grid last5"' in text and "QB1 vs PIT" in text
 
-    assert "Primetime splits — this game is SNF" in text
-    assert "player?season=2026" in text and 'target="_self"' in text  # player links in the grid
-    assert "Takeaways" in text
-    assert "Footnotes & caveats" in [e.label for e in app.expander]
-    for line in ["1 = fewest allowed", "Pass yards are gross", "Game-day inactives",
-                 "Grades: projected main yds"]:
+    # Heat map: toggle off by default, nothing rendered.
+    assert app.toggle[0].label == "Heat map" and app.toggle[0].value is False
+    assert "Each cell = the player's per-game avg" not in text
+
+    # Notes: takeaways, weather note, footnotes, legends.
+    for line in ["1 = fewest allowed", "Pass yards are gross", "Grades: projected main yds",
+                 "Proj is not a promise"]:
         assert line in text, line
 
 
-def test_player_page_shows_split_and_game_log(app):
+def test_game_page_heat_map_toggle(app):
+    open_game(app)
+    app.toggle[0].set_value(True).run()
+    assert not app.exception
+    text = all_text(app)
+    assert "Each cell = the player's per-game avg" in text and "**QB**" in text
+
+
+def test_game_page_offense_switch(app):
+    open_game(app)
+    app.segmented_control[0].set_value("PIT").run()
+    assert not app.exception
+    text = all_text(app)
+    assert app.query_params["off"] == "PIT"
+    assert expander(app, "What HOU allowed to QBs · last 5")
+    assert expander(app, "Team vs team · PIT offense vs HOU D")
+
+
+def test_game_page_position_switch(app):
+    open_game(app)
+    app.segmented_control[1].set_value("RB").run()
+    assert not app.exception
+    text = all_text(app)
+    assert app.query_params["pos"] == "RB"
+    assert '<span class="muted">RB1 · ' in text and '<span class="muted">RB2 · ' in text
+    assert "rush yds" in text and [b.label for b in app.button] == ["Quick view", "Quick view"]
+    assert expander(app, "What PIT allowed to RBs · last 5")
+
+
+def test_game_page_quick_view_from_pick(app):
     data = report.build_report(GAME_ID, get=fake_get)
     rb1 = data.positions["RB"].filter(pl.col("team") == "PIT", pl.col("role") == "RB1").row(0, named=True)
-    app.query_params.update({"player": rb1["player_id"], "team": "PIT", "game": GAME_ID})
+    text = open_game(app, off="PIT", pos="RB", pick=rb1["player_id"])
+    assert [t.label for t in app.tabs][:2] == ["Last 5 vs this D", "Splits"]
+    assert "vs HOU defense" in text and "; proj " in text
+    assert "RB1 vs HOU" in text
+    assert "HOU weeks " in text  # last 5 caption
+    assert "vs box (rushing)" in text and "Primetime vs normal · this game is SNF" in text
+    assert 'table class="grid splits"' in text
+    assert "Full page →" in text
+    labels = [b.label for b in app.button]
+    assert "✕ Close" in labels
+    # Close clears pick.
+    app.button[labels.index("✕ Close")].click().run()
+    assert not app.exception
+    assert "pick" not in app.query_params
+    assert "Last 5 vs this D" not in [t.label for t in app.tabs]
+
+
+def test_game_page_ignores_pick_from_other_team(app):
+    data = report.build_report(GAME_ID, get=fake_get)
+    hou_qb = data.positions["QB"].filter(pl.col("team") == "HOU").row(0, named=True)
+    open_game(app, off="PIT", pick=hou_qb["player_id"])
+    assert "Last 5 vs this D" not in [t.label for t in app.tabs]
+
+
+def open_player(app, player_id, team, **params):
+    app.query_params.update({"player": player_id, "team": team, "game": GAME_ID} | params)
     app.run().switch_page("views/player.py")
     app.run()
     assert not app.exception
-    text = all_text(app)
-    assert rb1["player"] in text
-    assert "vs HOU defense" in text and "; proj " in text
-    assert "rush yds" in text and 'table class="grid vsdef"' in text and "Proj ±" in text
+    return all_text(app)
+
+
+def test_player_page_tabs(app):
+    data = report.build_report(GAME_ID, get=fake_get)
+    rb1 = data.positions["RB"].filter(pl.col("team") == "PIT", pl.col("role") == "RB1").row(0, named=True)
+    text = open_player(app, rb1["player_id"], "PIT", off="PIT", pos="RB")
+    # Header: always visible.
+    assert rb1["player"] in text and "vs HOU defense" in text and "; proj " in text
+    back = [link for link in app.get("page_link") if link.proto.label == "← HOU @ PIT"][0]
+    assert "off=PIT" in str(back.proto) and "pos=RB" in str(back.proto)
     if data.grades.filter(pl.col("player_id") == rb1["player_id"]).height:
         assert "Beats his normal" in text
+    # Default tab: Matchup.
+    assert app.segmented_control[0].value == "matchup"
+    assert 'table class="grid vsdef"' in text and "Proj ±" in text
+    assert "Game log" not in text
+
+    app.segmented_control[0].set_value("last5").run()
+    text = all_text(app)
+    assert app.query_params["tab"] == "last5"
+    assert 'table class="grid last5"' in text and "RB1 vs HOU" in text
+
+    app.segmented_control[0].set_value("splits").run()
+    text = all_text(app)
     assert "Primetime vs normal" in text and "Prime (G)" in text and "Normal (G)" in text
-    assert "Last 3 REG seasons, all his teams." in text
+    assert "Last 3 REG seasons, all his teams" in text
+
+    app.segmented_control[0].set_value("trend").run()
+    assert not app.exception
+    text = all_text(app)
+    assert "Trend (2026)" in text
     assert "Game log" in text and 'table class="grid gamelog"' in text
 
+
+def test_player_page_without_game_defaults_to_trend(app):
+    data = report.build_report(GAME_ID, get=fake_get)
+    rb1 = data.positions["RB"].filter(pl.col("team") == "PIT", pl.col("role") == "RB1").row(0, named=True)
+    app.query_params.update({"player": rb1["player_id"], "team": "PIT", "season": "2026", "week": "13"})
+    app.run().switch_page("views/player.py")
+    app.run()
+    assert not app.exception
+    assert app.segmented_control[0].value == "trend"
+    assert "Open from a game to see the matchup and projection." in all_text(app)
 
 
 def test_heatmap_rows_cover_every_holder_stat():
@@ -181,7 +275,7 @@ def test_dark_team_colors_get_a_visible_dark_mode_accent():
 
 
 def test_game_page_flags_missing_role_and_unrecorded_weather(app):
-    app.query_params.update({"game": "2026_12_SEA_SF", "week": "12"})
+    app.query_params.update({"game": "2026_12_SEA_SF", "week": "12", "off": "SF"})
     app.run().switch_page("views/game.py")
     app.run()
     assert not app.exception
@@ -196,7 +290,7 @@ def test_game_page_shows_scheme_section(app):
     app.run()
     assert not app.exception
     text = all_text(app)
-    assert "Scheme matchups (coverage + box)" in text
+    assert expander(app, "Scheme: coverage + box · PIT D")
     assert "Context only." in text and "Sacks + QB hits" in text
     # "pressure" only ever appears in the "not a full pressure rate" caveat, never as a label.
     lower = text.lower()
@@ -205,13 +299,14 @@ def test_game_page_shows_scheme_section(app):
     assert 'table class="grid scheme rush"' in text and "His yds/carry" in text
     assert text.index("RB rushing vs PIT box") < text.index("receiving vs PIT coverage")
     assert "Box mix vs runs" in text
-    assert "How the scheme edges work" in [e.label for e in app.expander]
+    assert "**How the scheme edges work**" in text
 
 
 def test_player_page_shows_coverage_from_game(app):
     data = report.build_report(GAME_ID, get=fake_get)
     holder = data.scheme["edges"].filter(pl.col("label").is_null()).row(0, named=True)
-    app.query_params.update({"player": holder["player_id"], "team": holder["team"], "game": GAME_ID})
+    app.query_params.update({"player": holder["player_id"], "team": holder["team"], "game": GAME_ID,
+                             "tab": "splits"})
     app.run().switch_page("views/player.py")
     app.run()
     assert not app.exception
@@ -223,7 +318,8 @@ def test_player_page_shows_coverage_from_game(app):
 def test_rb_player_page_shows_box_before_coverage(app):
     data = report.build_report(GAME_ID, get=fake_get)
     rb = data.scheme["rush_edges"].row(0, named=True)
-    app.query_params.update({"player": rb["player_id"], "team": rb["team"], "game": GAME_ID})
+    app.query_params.update({"player": rb["player_id"], "team": rb["team"], "game": GAME_ID,
+                             "tab": "splits"})
     app.run().switch_page("views/player.py")
     app.run()
     assert not app.exception
