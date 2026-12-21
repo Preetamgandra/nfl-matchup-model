@@ -83,6 +83,10 @@ notebooks/         # scratch exploration only, never imported
   - Expected output = projected yds percentile within his role.
   - Beats his normal = projected yds / his season avg, percentile across all holders.
 - Blowouts / halftime margin are NOT used (user decision). Vegas total + spread are allowed pre-game inputs.
+- **Rain adjustment** (`projection.RAIN_FACTORS`): outdoor game with forecast precip chance >= 50% ->
+  WR/TE rec yds x0.92, WR/TE TDs x0.80, RB receptions x0.86 / targets x0.87 / rec yds x0.90,
+  QB pass TDs x0.92. Measured on Open-Meteo archived forecasts 2024-26 and kept only where it held up
+  out of sample. No RB rushing boost (user asked; data showed rush yds -4% in rain). Tagged 🌧 on screen.
 
 ## Rules for agents
 - Small, testable functions. Every transform in `src/` gets at least one pytest test.

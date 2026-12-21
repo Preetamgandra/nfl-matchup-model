@@ -189,3 +189,12 @@ holder cache only invalidated by bumping `_v1` by hand; backtest uses closing li
 (slightly optimistic vs a mid-week report); RB2/WR3 Expected grade ranks a season avg that includes
 higher-role games; player trend avg line spans all his teams while the header avg is this team only;
 badge tooltips don't work on touch.
+
+- [x] Rain adjustment (user request 2026-12-20: "buff RBs, deflate WR/QB when rain >= 50%").
+  Open-Meteo archive (actual) + historical-forecast API (precip chance) for all 705 outdoor REG games
+  2023-26; chance only exists 2024+ (49 games >= 50%). Out of sample (learn 2024 -> test 2025-26 and
+  reverse), kept: WR/TE rec yds -8%, WR/TE TDs -20%, RB rec/targets/rec yds -10 to -14%, QB pass TDs -8%.
+  Dropped: RB rushing boost (carries +2% made it worse, rush yds -4% in rain), QB pass yds/attempts
+  (mixed), WR/TE receptions/targets (no effect). Avg miss in rain games 9.54 -> 9.50 / 10.15 -> 9.99.
+  Live forecasts only (not in the backtest: nflverse has no past precip chance). User chose the 🌧 tag.
+  Not stats-reviewed yet.

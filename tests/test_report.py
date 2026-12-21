@@ -551,3 +551,9 @@ def test_last5_table_rows_and_summary():
     assert table["Player"].to_list()[5:] == ["5-game avg", "League avg", "vs league"]
     assert table["rec yds"].to_list()[5] == "48.0"
     assert report.format_last5_table(info, "QB").height == 0  # no QB1 rows in this toy data
+
+
+def test_rain_text_shows_percent_only_when_adjusted():
+    assert report.rain_text({"rain_factor": 0.92}) == "🌧 −8%"
+    assert report.rain_text({"rain_factor": None}) == ""
+    assert report.rain_text({}) == ""

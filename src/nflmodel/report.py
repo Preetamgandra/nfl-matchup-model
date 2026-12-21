@@ -334,7 +334,11 @@ def projection_footnote(miss_weeks=None):
             "his season avg for QB stats; for most other stats it was only about equal "
             "(within a few %). Stats where it did worse use his season avg. "
             f"Formula stats: {', '.join(formula_stats)} (not all roles; Method column). "
-            f"Proj* = fewer than {SMALL} games in this role.")
+            f"Proj* = fewer than {SMALL} games in this role. "
+            f"🌧 = rain adjustment: outdoors with a forecast precip chance >= "
+            f"{projection.RAIN_MIN_PCT}%, WR/TE rec yds -8% and TDs -20%, RB catches/targets "
+            "-13 to -14% and rec yds -10%, QB pass TDs -8% (measured on 2024-26 rain-forecast "
+            "games; no RB rushing boost, the data didn't support one).")
     if miss_weeks is None:
         return (text + " No backtest saved before this week, so no typical miss "
                 "(run `uv run python -m nflmodel.backtest`).")
@@ -427,10 +431,12 @@ def add_projections(matchup, game, holders, backups, weather_by_game, model, coe
         for _, backup_holders in team_backups:
             targets.append(projection.game_targets(game, {team: backup_holders}))
     targets = pl.concat(targets).unique(["team", "role", "player_id"])
-    columns = ["team", "role", "player_id", "stat", "projection", "method", "in_role_games"]
+    columns = ["team", "role", "player_id", "stat", "projection", "method", "in_role_games",
+               "rain_factor"]
     if targets.height == 0:
         return matchup.with_columns(pl.lit(None, dtype=pl.Float64).alias("projection"),
                                     pl.lit(None, dtype=pl.String).alias("method"),
+                                    pl.lit(None, dtype=pl.Float64).alias("rain_factor"),
                                     pl.lit(None, dtype=pl.Int64).alias("in_role_games"),
                                     ), pl.DataFrame()
     projected = projection.project_targets(targets, model, coefs, weather_by_game)
@@ -659,6 +665,14 @@ def _miss_text(row):
     return "" if miss is None else f"±{miss:.1f}"
 
 
+def rain_text(row):
+    """'🌧 -8%' when the rain adjustment scaled this projection, else ''."""
+    factor = row.get("rain_factor")
+    if factor is None:
+        return ""
+    return f"🌧 {round((factor - 1) * 100):+d}%".replace("-", "−")
+
+
 def format_role_table(table):
     """Role / player / games shown on the first stat row of each player only."""
     rows = []
@@ -683,7 +697,8 @@ def format_role_table(table):
             "Avg": _fmt(row["player_avg"]),
             "Proj": _proj_text(row),
             "±": _miss_text(row),
-            "Method": projection.METHOD_LABEL.get(row.get("method"), ""),
+            "Method": " ".join(filter(None, [projection.METHOD_LABEL.get(row.get("method"), ""),
+                                             rain_text(row)])),
             "Opp allows": _fmt(row["def_allowed"]) + ("*" if row["def_games"] < SMALL else ""),
             "Opp rank": "" if row["def_rank"] is None else str(row["def_rank"]),
             "Lg avg": _fmt(row["league_avg"]),

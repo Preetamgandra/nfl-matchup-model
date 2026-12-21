@@ -394,3 +394,36 @@ def test_report_footnote_with_and_without_backtest():
     assert "No backtest saved" in report.projection_footnote(None)
     note = report.projection_footnote((2026, 3, 5))
     assert "2026 weeks 3-5" in note and "pass yds (gross)" in note
+
+
+def test_rain_games_needs_outdoors_and_50_pct_chance():
+    weather_by_game = {
+        "wet": {"roof": "outdoors", "precip_pct": 50},
+        "dry": {"roof": "outdoors", "precip_pct": 49},
+        "dome": {"roof": "dome", "precip_pct": 90},
+        "unknown": {"roof": "outdoors", "precip_pct": None},
+    }
+    assert projection.rain_games(weather_by_game) == ["wet"]
+    assert projection.rain_games(None) == []
+
+
+def test_apply_rain_scales_only_listed_stats_in_rain_games():
+    projected = pl.DataFrame({
+        "game_id": ["wet", "wet", "wet", "wet", "dry"],
+        "role": ["WR1", "WR1", "RB1", "QB1", "WR1"],
+        "stat": ["receiving_yards", "receptions", "rushing_yards", "passing_tds",
+                 "receiving_yards"],
+        "projection": [100.0, 5.0, 60.0, 2.0, 100.0],
+    })
+    weather_by_game = {"wet": {"roof": "outdoors", "precip_pct": 80},
+                       "dry": {"roof": "outdoors", "precip_pct": 10}}
+    out = projection.apply_rain(projected, weather_by_game)
+    # WR rec yds x0.92, QB pass TDs x0.92; WR receptions + RB rushing untouched; dry game untouched.
+    assert out["projection"].to_list() == pytest.approx([92.0, 5.0, 60.0, 1.84, 100.0])
+    assert out["rain_factor"].to_list() == [0.92, None, None, 0.92, None]
+
+
+def test_rain_never_boosts_or_touches_rb_rushing():
+    for (role, stat), factor in projection.RAIN_FACTORS.items():
+        assert factor < 1
+        assert stat not in ("rushing_yards", "carries")

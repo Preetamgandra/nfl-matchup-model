@@ -494,6 +494,50 @@ def apply_weather(features, weather_by_game):
     ).drop("w_roof", "w_temp", "w_wind", "w_given")
 
 
+# Rain: outdoor games with a forecast precip chance >= RAIN_MIN_PCT get these stats scaled.
+# Measured 2026-12-20 (user asked for it): Open-Meteo archived forecasts for every outdoor
+# REG game 2024-2026 (49 games forecast >= 50%), ratio of actual / projection in those
+# games vs the other outdoor games. Kept only stats where applying factors learned on 2024
+# lowered the miss in 2025-26 AND factors learned on 2025-26 lowered it in 2024 (or held
+# flat one way). Dropped (no or wrong effect): RB rushing boost (rain rush yds -4%, carries
+# +2% made it worse), QB pass yds/attempts, WR/TE receptions/targets. Past games have no
+# archived chance in nflverse, so only live forecasts trigger it (not in the backtest).
+RAIN_MIN_PCT = 50
+PASS_CATCHERS = ["WR1", "WR2", "WR3", "TE1"]
+RAIN_FACTORS = {
+    **{(role, "receiving_yards"): 0.92 for role in PASS_CATCHERS},
+    **{(role, "total_tds"): 0.80 for role in PASS_CATCHERS},
+    **{(role, "receptions"): 0.86 for role in ["RB1", "RB2"]},
+    **{(role, "targets"): 0.87 for role in ["RB1", "RB2"]},
+    **{(role, "receiving_yards"): 0.90 for role in ["RB1", "RB2"]},
+    ("QB1", "passing_tds"): 0.92,
+}
+
+
+def rain_games(weather_by_game):
+    """Game ids whose weather says outdoors with precip chance >= RAIN_MIN_PCT."""
+    wet = []
+    for game_id, info in (weather_by_game or {}).items():
+        indoors = info.get("roof") in ("dome", "closed")
+        chance = info.get("precip_pct")
+        if not indoors and chance is not None and chance >= RAIN_MIN_PCT:
+            wet.append(game_id)
+    return wet
+
+
+def apply_rain(projected, weather_by_game):
+    """Scale RAIN_FACTORS stats in rain games. Adds rain_factor (null = not adjusted)."""
+    factor = pl.lit(None, dtype=pl.Float64)
+    for (role, stat), value in RAIN_FACTORS.items():
+        is_pair = (pl.col("role") == role) & (pl.col("stat") == stat)
+        factor = pl.when(is_pair).then(pl.lit(value)).otherwise(factor)
+    in_rain = pl.col("game_id").is_in(rain_games(weather_by_game))
+    projected = projected.with_columns(
+        pl.when(in_rain).then(factor).otherwise(None).alias("rain_factor"))
+    return projected.with_columns(
+        (pl.col("projection") * pl.col("rain_factor").fill_null(1.0)).alias("projection"))
+
+
 def project_targets(targets, model, coefs, weather_by_game=None):
     """`targets` (TARGET_COLUMNS) -> one row per (target, stat) with `projection`.
 
@@ -504,7 +548,8 @@ def project_targets(targets, model, coefs, weather_by_game=None):
     history = model["history"]
     features = build_features(targets, history["log"], history["role_stats"],
                               history["schedules"])
-    return add_projection(apply_weather(features, weather_by_game), coefs)
+    projected = add_projection(apply_weather(features, weather_by_game), coefs)
+    return apply_rain(projected, weather_by_game)
 
 
 def week_projections(model, season, week, coefs, weather_by_game=None):

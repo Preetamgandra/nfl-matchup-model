@@ -339,6 +339,9 @@ def proj_cell(raw):
     method = projection.METHOD_LABEL.get(raw.get("method"))
     if method:
         cell += f'<span class="sub method">{method}</span>'
+    rain = report.rain_text(raw)
+    if rain:
+        cell += f'<span class="sub method">{rain}</span>'
     return cell
 
 
@@ -1019,6 +1022,8 @@ def projection_chips(block):
         method = projection.METHOD_LABEL.get(raw["method"])
         if method:
             text += f" · {method}"
+        if report.rain_text(raw):
+            text += f" · {report.rain_text(raw)}"
         chips.append(f'<span class="chip">{escape(text)}</span>')
     return " ".join(chips) or '<span class="muted">No projection.</span>'
 
